@@ -918,6 +918,8 @@ For the strongest Claude/Codex startup parity, the engines could run in customiz
 
 ## API surface touched
 
+Full consumer-facing reference — endpoints, auth scopes, response shapes, verified-live pitfalls, and the metrics DAG derives — lives in [`docs/DEVIN-API.md`](docs/DEVIN-API.md). Update that file in the same commit whenever a new endpoint is consumed or a verified-live behavior changes.
+
 | Endpoint | Method | Used by |
 |---|---|---|
 | `/v3/enterprise/consumption/cycles` | GET | all agent commands, dashboard, usage, doctor |
@@ -930,6 +932,13 @@ For the strongest Claude/Codex startup parity, the engines could run in customiz
 | `/v3beta1/enterprise/organizations/{org_id}/consumption/acu-limits` | GET/PATCH | global command, status, optional org guardrails |
 | `/v3beta1/enterprise/users/{user_id}/consumption/acu-limits` | GET/PATCH | set-limits, boost, user, dashboard, usage |
 | `/v3beta1/enterprise/users/consumption/acu-limits` | GET | status, user, dashboard, usage, doctor |
+| `/v3beta1/enterprise/usage-policies/budgets` | GET | budget, dashboard Budgets tab |
+| `/v3beta1/enterprise/usage-policies/budgets/{budget_id}` | PATCH | budget, dashboard budget edits |
+| `/v3beta1/enterprise/usage-policies/budgets/{budget_id}/tiers` | GET/POST | dashboard tier panels + tier creation |
+| `/v3beta1/enterprise/usage-policies/tiers/{tier_id}` | GET/PATCH | dashboard tier updates + verification |
+| `/v3beta1/enterprise/usage-policies/budgets/{budget_id}/requests` | GET | dashboard pending-request panel |
+| `/v3beta1/enterprise/usage-policies/requests/{request_id}` | GET | dashboard request decisions (pre-write re-read + verify) |
+| `/v3beta1/enterprise/usage-policies/requests/{request_id}/approve` or `/deny` | POST | dashboard request decisions |
 | `/v3/enterprise/metrics/usage` | GET | doctor |
 | `/v3/enterprise/sessions` | GET | sessions (all-org stream, `created_after`/`created_before` window), dashboard (per-user Devin Cloud session stats; degrades if unavailable) |
 | `/v3/organizations/{org_id}/sessions/{session_id}/messages` | GET | sessions (prompt traces; raw `session_id`, oldest-first, `total` always null) |
@@ -958,6 +967,7 @@ For the strongest Claude/Codex startup parity, the engines could run in customiz
 | `lib/boost-plan.jq` | Boost + Borrow zero-sum plan |
 | `lib/boost-check.jq` | Pool-headroom check for overage path |
 | `lib/borrow-caps.jq` | Zero-sum cap-seeding for `set-limits-new` and targeted `set-limits <email>` (uncapped users funded by Borrowing from lowest consumers) |
+| `docs/DEVIN-API.md` | Consumer-facing Devin API reference: endpoints, scopes, shapes, verified-live pitfalls, derived metrics (kept current with every new endpoint) |
 | `playbooks/_common.md` | API contract, safety rules, UI instructions |
 | `playbooks/{set-limits,set-limits-new,flat-cap,org-cap,new-cycle,boost,boost-all,boost-org,over,warning,critical,user,status,sessions,models,all-commands}.md` | Agent command flows |
 | `test/` | zsh tests + fixtures |
