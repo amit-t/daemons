@@ -918,7 +918,7 @@ For the strongest Claude/Codex startup parity, the engines could run in customiz
 
 ## API surface touched
 
-Full consumer-facing reference — endpoints, auth scopes, response shapes, verified-live pitfalls, and the metrics DAG derives — lives in [`docs/DEVIN-API.md`](docs/DEVIN-API.md). Update that file in the same commit whenever a new endpoint is consumed or a verified-live behavior changes.
+Full consumer-facing reference — endpoints, auth scopes, response shapes, verified-live pitfalls, and the metrics DAG derives — lives in [`docs/DEVIN-API.md`](docs/DEVIN-API.md). Update that file in the same commit whenever a new endpoint is consumed or a verified-live behavior changes. A shareable export is committed as [`docs/DEVIN-API.pdf`](docs/DEVIN-API.pdf); regenerate it after edits with headless Chrome (`--headless --no-pdf-header-footer --print-to-pdf`) from an HTML rendering of the Markdown.
 
 | Endpoint | Method | Used by |
 |---|---|---|
@@ -968,6 +968,7 @@ Full consumer-facing reference — endpoints, auth scopes, response shapes, veri
 | `lib/boost-check.jq` | Pool-headroom check for overage path |
 | `lib/borrow-caps.jq` | Zero-sum cap-seeding for `set-limits-new` and targeted `set-limits <email>` (uncapped users funded by Borrowing from lowest consumers) |
 | `docs/DEVIN-API.md` | Consumer-facing Devin API reference: endpoints, scopes, shapes, verified-live pitfalls, derived metrics (kept current with every new endpoint) |
+| `docs/DEVIN-API.pdf` | Shareable PDF export of `DEVIN-API.md`; regenerate on doc changes |
 | `playbooks/_common.md` | API contract, safety rules, UI instructions |
 | `playbooks/{set-limits,set-limits-new,flat-cap,org-cap,new-cycle,boost,boost-all,boost-org,over,warning,critical,user,status,sessions,models,all-commands}.md` | Agent command flows |
 | `test/` | zsh tests + fixtures |
