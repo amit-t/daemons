@@ -1,8 +1,6 @@
 #!/usr/bin/env zsh
-# dag usage — local, read-only per-user consumed-vs-cap report.
-# Lists every enterprise user with current-cycle consumed ACUs, their effective
-# Local Agent cap (explicit per-user override, else default user limit, else none),
-# and the consumed/cap ratio, sorted by most-pressured first.
+# dag usage — local, read-only enterprise consumption report.
+# User limit policies are budget-scoped and are read only with --budget.
 #
 # Deterministic and local: GET requests only, no API writes, no agent launch.
 # All arithmetic lives in lib/usage.jq. The cog_ key travels only as a curl
@@ -40,9 +38,6 @@ _dag_usage_fetch() {
           ;;
         */v3/enterprise/consumption/daily*|*/v3/enterprise/consumption/cycles*)
           print -ru2 -- "dag usage: permission hint: usage consumption requires ViewAccountConsumption on the Devin service-user key."
-          ;;
-        */v3beta1/enterprise/users*/consumption/acu-limits*)
-          print -ru2 -- "dag usage: permission hint: Local Agent ACU-limit reads require ViewAccountConsumption on the Devin service-user key."
           ;;
       esac
     fi
@@ -167,16 +162,115 @@ _dag_usage_resolve_user_email() {  # $1=base $2=hdr $3=normalized-email $4=workd
   return 1
 }
 
-_dag_usage_user_detail_json() {  # stdin: consumption body; args = user_json default_cap override after before gen pool
-  local user_json=$1 default_cap=$2 override=$3 after=$4 before=$5 gen=$6 pool=$7
+_dag_usage_valid_scope_id() {
+  local value="${1:-}"
+  [[ -n "$value" && "$value" != -* && "$value" != "." && "$value" != ".." &&
+    "$value" != *'/'* && "$value" != *'?'* && "$value" != *'#'* &&
+    "$value" != *[[:cntrl:]]* ]]
+}
+
+_dag_usage_resolve_budget() {  # $1=base $2=header $3=exact id $4=workdir
+  local base=$1 hdr=$2 budget_id=$3 work=$4 pages="${4}/budget-pages.jsonl"
+  local cursor="" enc url page has_next seen="${4}/budget-cursors.txt"
+  : > "$pages" && : > "$seen" || return 1
+  while true; do
+    url="${base}/v3/enterprise/usage-policies/budgets?first=200"
+    if [[ -n "$cursor" ]]; then
+      enc=$(_dag_uri "$cursor") || return 1
+      url+="&after=${enc}"
+    fi
+    page=$(_dag_usage_fetch "$url" "$hdr") || return 1
+    if ! jq -e 'type=="object" and (.items|type=="array") and
+      (.has_next_page|type=="boolean") and
+      (if .has_next_page then (.end_cursor|type=="string" and length>0) else true end)' \
+      <<<"$page" >/dev/null; then
+      print -ru2 -- "dag usage: malformed budget page: ${page}"
+      return 1
+    fi
+    print -r -- "$page" >> "$pages" || return 1
+    has_next=$(jq -r '.has_next_page' <<<"$page")
+    [[ "$has_next" == true ]] || break
+    cursor=$(jq -r '.end_cursor' <<<"$page")
+    if [[ -z "$cursor" ]] || grep -Fxq -- "$cursor" "$seen"; then
+      print -ru2 -- "dag usage: missing or repeated budget cursor"
+      return 1
+    fi
+    print -r -- "$cursor" >> "$seen"
+  done
+  jq -sce --arg id "$budget_id" '
+    [.[].items[]] as $items
+    | ([$items[].budget_id] | length == (unique | length)) as $unique_ids
+    | if (all($items[]; (.budget_id|type=="string" and length>0)) | not) or ($unique_ids | not)
+      then error("malformed or duplicate budget IDs")
+      else [$items[] | select(.budget_id==$id and .status=="active")] as $matches
+      | if ($matches|length)!=1 then error("budget ID is missing, repeated, or not active")
+        elif ($matches[0].org_ids|type)!="array"
+          or (any($matches[0].org_ids[]; type!="string" or length==0))
+          or (any($matches[0].org_ids[]; if type=="string" then test("[[:cntrl:]]") else false end))
+          or (($matches[0].org_ids|length)!=(($matches[0].org_ids|unique)|length))
+        then error("budget has invalid or duplicate linked org IDs")
+        else $matches[0] | {budget_id, name:(.name // ""), org_ids}
+        end
+      end' "$pages" 2>/dev/null || {
+        print -ru2 -- "dag usage: target budget is missing, inactive, or malformed"
+        return 1
+      }
+}
+
+_dag_usage_budget_user_data() {  # $1=base $2=hdr $3=budget JSON $4=user id $5=after $6=before $7=work
+  local base=$1 hdr=$2 budget=$3 user_id=$4 after=$5 before=$6 work=$7
+  local bid enc_bid enc_uid url policy oid enc_oid body
+  bid=$(jq -r '.budget_id' <<<"$budget")
+  _dag_usage_valid_scope_id "$user_id" || {
+    print -ru2 -- "dag usage: invalid resolved user ID"
+    return 1
+  }
+  enc_bid=$(_dag_uri "$bid") && enc_uid=$(_dag_uri "$user_id") || return 1
+  url="${base}/v3/enterprise/usage-policies/budgets/${enc_bid}/users/${enc_uid}"
+  policy=$(_dag_usage_fetch "$url" "$hdr") || return 1
+  if ! jq -e --arg id "$user_id" '
+    . as $policy
+    | $policy.user_id == $id
+      and all(["cycle_acu_limit_override","temporary_cycle_acu_limit","effective_cycle_acu_limit"][];
+        . as $field
+        | $policy | has($field)
+          and (.[$field] | . == null or (type=="number" and .>=0 and floor==.)))' \
+    <<<"$policy" >/dev/null; then
+    print -ru2 -- "dag usage: Devin returned an invalid budget user policy"
+    return 1
+  fi
+  print -r -- "$policy" > "${work}/budget-user-policy.json" || return 1
+  : > "${work}/budget-user-dailies.json" || return 1
+  while IFS= read -r oid; do
+    _dag_usage_valid_scope_id "$oid" || {
+      print -ru2 -- "dag usage: invalid linked org ID"
+      return 1
+    }
+    enc_oid=$(_dag_uri "$oid") || return 1
+    body=$(_dag_usage_fetch \
+      "${base}/v3/organizations/${enc_oid}/consumption/daily/users/${enc_uid}?time_after=${after}&time_before=${before}" \
+      "$hdr") || return 1
+    if ! jq -e '(.total_acus|type=="number" and .>=0) and
+      (.consumption_by_date|type=="array") and
+      all(.consumption_by_date[]; (.date|type=="number") and (.acus|type=="number" and .>=0))' \
+      <<<"$body" >/dev/null; then
+      print -ru2 -- "dag usage: invalid budget-scoped daily consumption response for org ${oid}"
+      return 1
+    fi
+    print -r -- "$body" >> "${work}/budget-user-dailies.json" || return 1
+  done < <(jq -r '.org_ids[]' <<<"$budget")
+  jq -s '{total_acus: ([.[].total_acus] | add // 0), consumption_by_date: ([.[].consumption_by_date[]] | group_by(.date) | map({date: .[0].date, acus: ([.[].acus] | add), acus_by_product: (map(.acus_by_product // {} | to_entries[]) | group_by(.key) | map({key: .[0].key, value: (map(.value // 0) | add)}) | from_entries)}))}' \
+    "${work}/budget-user-dailies.json"
+}
+
+_dag_usage_user_detail_json() {  # stdin: validated consumption body; args = user, after, before, gen, scope, budget, policy
+  local user_json=$1 after=$2 before=$3 gen=$4 scope=$5 budget=${6:-null} policy=${7:-null}
   jq -c \
     --argjson user "$user_json" \
-    --argjson default_cap "$default_cap" \
-    --argjson override "$override" \
     --argjson after "$after" \
     --argjson before "$before" \
     --arg generated_at "$gen" \
-    --argjson pool "$pool" '
+    --arg scope "$scope" --argjson budget "$budget" --argjson policy "$policy" '
     def products($d): {
       devin: ($d.acus_by_product.devin // 0),
       cascade: ($d.acus_by_product.cascade // 0),
@@ -189,20 +283,9 @@ _dag_usage_user_detail_json() {  # stdin: consumption body; args = user_json def
       acus_by_product: products(.)
     }) | sort_by(.date)) as $daily
     | ((.total_acus // ([$daily[].acus] | add // 0))) as $total
-    | (if $override != null then {cap: $override, source: "override"}
-       elif $default_cap != null then {cap: $default_cap, source: "default"}
-       else {cap: null, source: "none"} end) as $cap
-    | (if $cap.cap == null then null
-       elif $cap.cap == 0 then null
-       else ($total / $cap.cap) end) as $ratio
-    | (if $cap.cap == null then "UNLIMITED"
-       elif $cap.cap == 0 then (if $total > 0 then "OVER" else "BLOCKED" end)
-       elif $ratio >= 1 then "OVER"
-       elif $ratio >= 0.8 then "NEAR"
-       else "OK" end) as $state
     | {
+        usage_scope: $scope,
         generated_at: $generated_at,
-        pool: $pool,
         cycle: {after: $after, before: $before},
         user: {
           email: $user.email,
@@ -210,9 +293,8 @@ _dag_usage_user_detail_json() {  # stdin: consumption body; args = user_json def
           name: ($user.name // ""),
           lookup_source: $user.lookup_source
         },
-        default_cap: $default_cap,
-        override: $override,
-        effective_cap: ($cap + {ratio: $ratio, state: $state}),
+        budget: $budget,
+        user_policy: $policy,
         usage: {
           total_acus: $total,
           daily: $daily,
@@ -229,17 +311,14 @@ _dag_usage_user_detail_json() {  # stdin: consumption body; args = user_json def
 
 _dag_usage_render_user_email() {  # $1=data-json $2=after_d $3=before_d
   local data=$1 after_d=$2 before_d=$3
-  local email uid name source generated pool total cap_text used_text state
+  local email uid name source generated total scope
   email=$(jq -r '.user.email' <<<"$data")
   uid=$(jq -r '.user.user_id' <<<"$data")
   name=$(jq -r '.user.name // ""' <<<"$data")
   source=$(jq -r '.user.lookup_source' <<<"$data")
   generated=$(jq -r '.generated_at' <<<"$data")
-  pool=$(jq -r '.pool' <<<"$data")
   total=$(jq -r '(.usage.total_acus * 10 | round) / 10' <<<"$data")
-  cap_text=$(jq -r 'if .effective_cap.cap == null then "∞ (none)" else "\(.effective_cap.cap) (\(.effective_cap.source))" end' <<<"$data")
-  used_text=$(jq -r 'if .effective_cap.ratio == null then "—" else "\(((.effective_cap.ratio * 1000 | round) / 10))%" end' <<<"$data")
-  state=$(jq -r '.effective_cap.state' <<<"$data")
+  scope=$(jq -r '.usage_scope' <<<"$data")
 
   print -r -- "dag usage --user-email — user: ${email}"
   if [[ -n "$name" ]]; then
@@ -247,9 +326,13 @@ _dag_usage_render_user_email() {  # $1=data-json $2=after_d $3=before_d
   else
     print -r -- "  user_id: ${uid}   lookup: ${source}"
   fi
-  print -r -- "  cycle: ${after_d} → ${before_d}   pool: ${pool} ACUs   generated: ${generated}"
+  print -r -- "  cycle: ${after_d} → ${before_d}   generated: ${generated}"
   print -r -- "  total: ${total} ACUs"
-  print -r -- "  effective Local Agent cap: ${cap_text}   used: ${used_text}   state: ${state}"
+  if [[ "$scope" == budget ]]; then
+    jq -r '.budget as $b | .user_policy as $p |
+      "  budget: \($b.name) (\($b.budget_id)) · direct orgs: \($b.org_ids|join(", "))",
+      "  user policy: effective \(if $p.effective_cycle_acu_limit == null then "Unlimited" else $p.effective_cycle_acu_limit end) · permanent \($p.cycle_acu_limit_override // "None") · temporary \($p.temporary_cycle_acu_limit // "None") · tier \($p.tier_name // "unknown") (\($p.limit_source // "unknown")) · tier cap \(if ($p|has("tier_cycle_acu_limit")) then (if $p.tier_cycle_acu_limit == null then "Unlimited" else $p.tier_cycle_acu_limit end) else "Unknown" end)"' <<<"$data"
+  fi
   print -r -- ""
 
   local rows
@@ -272,7 +355,7 @@ _dag_usage_render_user_email() {  # $1=data-json $2=after_d $3=before_d
 
   jq -r '.usage.product_totals |
     "product totals: devin \((.devin*10|round)/10)  cascade \((.cascade*10|round)/10)  terminal \((.terminal*10|round)/10)  review \((.review*10|round)/10)"' <<<"$data"
-  print -r -- "UI: app.devin.ai > Enterprise Settings > Consumption shows current-cycle Local Agent usage by product/user; Local Agent limits are API-managed."
+  print -r -- "User limits are budget-scoped; use dag budget-user <budget_id> <user_id>."
 }
 
 _dag_usage_prompt_group() {
@@ -292,6 +375,7 @@ _dag_usage_prompt_group() {
 
 dag_usage_report() {
   local json_only=0 top=0 group_mode=0 group_name="" user_mode=0 user_email_raw="" user_email=""
+  local budget_mode=0 budget_id=""
   while (( $# )); do
     case "$1" in
       --json) json_only=1 ;;
@@ -307,6 +391,19 @@ dag_usage_report() {
           return 2
         fi
         user_email_raw="$1"
+        ;;
+      --budget=*)
+        budget_mode=1
+        budget_id="${1#--budget=}"
+        ;;
+      --budget)
+        budget_mode=1
+        shift
+        if [[ -z "${1+x}" ]]; then
+          print -ru2 -- "dag usage: --budget requires an exact budget ID"
+          return 2
+        fi
+        budget_id="$1"
         ;;
       --group=*)
         group_mode=1
@@ -341,7 +438,7 @@ dag_usage_report() {
         top=$1
         ;;
       *)
-        print -ru2 -- "dag usage: unknown flag '$1' (expected --json, --top <n>, --group [idp-group-name], --user-email <email>)"
+        print -ru2 -- "dag usage: unknown flag '$1' (expected --json, --top <n>, --group [idp-group-name], --user-email <email>, --budget <budget_id>)"
         return 2
         ;;
     esac
@@ -352,12 +449,20 @@ dag_usage_report() {
     print -ru2 -- "dag usage: --user-email cannot be combined with --group"
     return 2
   fi
+  if (( budget_mode && (! user_mode || group_mode || top > 0) )); then
+    print -ru2 -- "dag usage: --budget is allowed only with --user-email, and not with --group or --top"
+    return 2
+  fi
   if (( user_mode )); then
     user_email=$(_dag_usage_normalize_email "$user_email_raw")
     if ! _dag_usage_valid_email "$user_email"; then
       print -ru2 -- "dag usage: --user-email must be an email address (got: ${user_email_raw:-<missing>})"
       return 2
     fi
+  fi
+  if (( budget_mode )) && ! _dag_usage_valid_scope_id "$budget_id"; then
+    print -ru2 -- "dag usage: invalid budget ID"
+    return 2
   fi
 
   local key
@@ -391,43 +496,36 @@ dag_usage_report() {
       return 1
     fi
 
-    # 2. Default per-user Local Agent limit (inherited when a user has no override).
-    local defbody default_cap
-    defbody=$(_dag_usage_fetch "${base}/v3beta1/enterprise/users/consumption/acu-limits" "$hdr" 1) || return 1
-    default_cap=$(jq -c '.local_agent.cycle_acu_limit // null' <<<"$defbody")
-
-    # 2b. Donor record (cycle-scoped Borrow memory, playbooks/_common.md hard
-    # rule 13): {email: baseline_cap} for the current cycle only. A record whose
-    # cycle_start differs from the live cycle is stale and ignored — that is
-    # what wipes DONOR-state suppression at every cycle roll.
-    local donor_baselines='{}'
-    local donor_src="${DAG_STATE_DIR:-${HOME}/.local/state/devin-acu-governor}/donors.json"
-    if [[ -f "$donor_src" ]]; then
-      donor_baselines=$(jq -c --argjson after "$after" '
-        if (type == "object") and (.cycle_start == $after)
-        then ((.donors // {}) | map_values(.baseline_cap // 0))
-        else {} end' "$donor_src" 2>/dev/null) || donor_baselines='{}'
-      [[ -n "$donor_baselines" ]] || donor_baselines='{}'
-    fi
-
     if (( user_mode )); then
-      local generated_at after_d before_d resolved uid encid cbody obody override data
+      local generated_at after_d before_d resolved uid encid cbody budget policy policy_body data scope budget_json
       generated_at=$(date -u -r "$now" +%Y-%m-%dT%H:%M:%SZ)
       after_d=$(date -r "$after" +%F)
       before_d=$(date -r "$before" +%F)
 
       resolved=$(_dag_usage_resolve_user_email "$base" "$hdr" "$user_email" "$work") || return $?
       uid=$(jq -r '.user_id' <<<"$resolved")
+      if (( budget_mode )) && ! _dag_usage_valid_scope_id "$uid"; then
+        print -ru2 -- "dag usage: invalid resolved user ID"
+        return 1
+      fi
       encid=$(_dag_uri "$uid")
 
-      cbody=$(_dag_usage_fetch \
-        "${base}/v3/enterprise/consumption/daily/users/${encid}?time_after=${after}&time_before=${before}" \
-        "$hdr" 1) || return 1
-      obody=$(_dag_usage_fetch \
-        "${base}/v3beta1/enterprise/users/${encid}/consumption/acu-limits" \
-        "$hdr" 1) || return 1
-      override=$(jq -c '.local_agent.cycle_acu_limit // null' <<<"$obody")
-      data=$(_dag_usage_user_detail_json "$resolved" "$default_cap" "$override" "$after" "$before" "$generated_at" "$pool" <<<"$cbody") || {
+      scope=enterprise
+      budget_json=null
+      policy=null
+      if (( budget_mode )); then
+        budget=$(_dag_usage_resolve_budget "$base" "$hdr" "$budget_id" "$work") || return 1
+        policy_body=$(_dag_usage_budget_user_data "$base" "$hdr" "$budget" "$uid" "$after" "$before" "$work") || return 1
+        policy=$(<"${work}/budget-user-policy.json")
+        cbody="$policy_body"
+        scope=budget
+        budget_json=$budget
+      else
+        cbody=$(_dag_usage_fetch \
+          "${base}/v3/enterprise/consumption/daily/users/${encid}?time_after=${after}&time_before=${before}" \
+          "$hdr" 1) || return 1
+      fi
+      data=$(_dag_usage_user_detail_json "$resolved" "$after" "$before" "$generated_at" "$scope" "$budget_json" "$policy" <<<"$cbody") || {
         print -ru2 -- "dag usage: failed to compute user usage detail"
         return 1
       }
@@ -499,15 +597,15 @@ dag_usage_report() {
       return 1
     fi
     if (( group_mode )); then
-      print -ru2 -- "dag usage: fetching consumption + cap for ${n_users} user(s) in IDP group '${group_name}'..."
+      print -ru2 -- "dag usage: fetching consumption for ${n_users} user(s) in IDP group '${group_name}'..."
     else
-      print -ru2 -- "dag usage: fetching consumption + cap for ${n_users} user(s)..."
+      print -ru2 -- "dag usage: fetching consumption for ${n_users} user(s)..."
     fi
 
-    # 4. Per-user current-cycle consumption + explicit override.
+    # 4. Per-user current-cycle consumption.
     local users="${work}/users.ndjson"
     : > "$users"
-    local line uid email name encid cbody obody consumed override i=0
+    local line uid email name encid cbody consumed i=0
     local last3_after=$(( now - (3 * 86400) ))
     local last3_acus last3_by_product idp_orgs idp_roles
     while IFS= read -r line; do
@@ -523,11 +621,6 @@ dag_usage_report() {
         "$hdr" 1) || { print -ru2 -- ""; return 1; }
       consumed=$(jq -c '.total_acus // 0' <<<"$cbody")
 
-      obody=$(_dag_usage_fetch \
-        "${base}/v3beta1/enterprise/users/${encid}/consumption/acu-limits" \
-        "$hdr" 1) || { print -ru2 -- ""; return 1; }
-      override=$(jq -c '.local_agent.cycle_acu_limit // null' <<<"$obody")
-
       if (( group_mode )); then
         last3_acus=$(jq -c --argjson cutoff "$last3_after" \
           '[.consumption_by_date[]? | select((.date // 0) >= $cutoff) | (.acus // 0)] | add // 0' \
@@ -542,17 +635,17 @@ dag_usage_report() {
         idp_orgs=$(jq -c '.idp_orgs // []' <<<"$line")
         idp_roles=$(jq -c '.idp_roles // []' <<<"$line")
         jq -nc --arg email "$email" --arg user_id "$uid" --arg name "$name" \
-          --argjson consumed "$consumed" --argjson override "$override" \
+          --argjson consumed "$consumed" \
           --argjson last3_acus "$last3_acus" --argjson last3_by_product "$last3_by_product" \
           --argjson idp_orgs "$idp_orgs" --argjson idp_roles "$idp_roles" \
-          '{email:$email, user_id:$user_id, name:$name, consumed:$consumed, override:$override,
+          '{email:$email, user_id:$user_id, name:$name, consumed:$consumed,
             last3_acus:$last3_acus, last3_by_product:$last3_by_product,
             idp_orgs:$idp_orgs, idp_roles:$idp_roles}' \
           >> "$users"
       else
         jq -nc --arg email "$email" --arg user_id "$uid" --arg name "$name" \
-          --argjson consumed "$consumed" --argjson override "$override" \
-          '{email:$email, user_id:$user_id, name:$name, consumed:$consumed, override:$override}' \
+          --argjson consumed "$consumed" \
+          '{email:$email, user_id:$user_id, name:$name, consumed:$consumed}' \
           >> "$users"
       fi
     done < "$roster"
@@ -566,11 +659,10 @@ dag_usage_report() {
     data=$(jq -n \
       --argjson pool "$pool" --arg gen "$generated_at" \
       --argjson after "$after" --argjson before "$before" \
-      --argjson default_cap "$default_cap" \
-      --argjson donor_baselines "$donor_baselines" \
+      --argjson group_mode "$group_mode" \
       --slurpfile users "$users" \
       '{pool:$pool, generated_at:$gen, cycle:{after:$after, before:$before},
-        default_cap:$default_cap, donor_baselines:$donor_baselines, users:$users[0:]}' \
+        group_mode:$group_mode, users:$users[0:]}' \
       | jq -f "${daemon_dir}/lib/usage.jq") || {
         print -ru2 -- "dag usage: failed to compute usage table (lib/usage.jq)"
         return 1
@@ -595,16 +687,14 @@ dag_usage_report() {
       now_d=$(date -r "$now" +%F)
       print -r -- "dag usage --group — IDP group: ${group_name}"
       print -r -- "  cycle: ${after_d} → ${before_d}   last3: ${last3_after_d} → ${now_d}   pool: ${pool} ACUs   generated: ${generated_at}"
-      local defshow
-      defshow=$(jq -r 'if .default_cap == null then "<unset>" else (.default_cap|tostring) end' <<<"$data")
-      print -r -- "  default per-user Local Agent cap: ${defshow}"
+      print -r -- "  User limits are budget-scoped; use dag budget-user <budget_id> <user_id>."
       print -r -- ""
 
       local rows
       rows=$(jq -r '
         def r1($x): (($x*10)|round)/10;
-        (["EMAIL","CYCLE","LAST3","3D/DAY","DEVIN","CASCADE","TERMINAL","REVIEW","CAP","USED%","STATE","ROLES"]),
-        (.rows | sort_by((.last3_acus // 0), .sort_key) | reverse | .[] | [
+        (["EMAIL","CYCLE","LAST3","3D/DAY","DEVIN","CASCADE","TERMINAL","REVIEW","ROLES"]),
+        (.rows[] | [
           .email,
           (r1(.consumed)|tostring),
           (r1(.last3_acus // 0)|tostring),
@@ -613,9 +703,6 @@ dag_usage_report() {
           (r1(.last3_by_product.cascade // 0)|tostring),
           (r1(.last3_by_product.terminal // 0)|tostring),
           (r1(.last3_by_product.review // 0)|tostring),
-          (if .cap == null then "∞" else (.cap|tostring) end),
-          (if .ratio == null then "—" else (r1(.ratio*100)|tostring) end),
-          .state,
           ((.idp_roles // []) | join(","))
         ]) | @tsv' <<<"$data")
       if (( top > 0 )); then
@@ -625,32 +712,24 @@ dag_usage_report() {
       print -r -- ""
 
       jq -r '.totals |
-        "Group totals: \(.users) users  cycle \((.total_consumed*10|round)/10)  last3 \((.last3_acus*10|round)/10)  sum_caps \(.sum_caps)  " +
-        "OVER \(.n_over)  NEAR \(.n_near)  DONOR \(.n_donor // 0)  UNLIMITED \(.n_unlimited)  BLOCKED \(.n_blocked)"' <<<"$data"
+        "Group totals: \(.users) users  cycle \((.total_consumed*10|round)/10)  last3 \((.last3_acus*10|round)/10)"' <<<"$data"
       jq -r '.totals.last3_by_product |
         "last3 product mix: devin \((.devin*10|round)/10)  cascade \((.cascade*10|round)/10)  terminal \((.terminal*10|round)/10)  review \((.review*10|round)/10)"' <<<"$data"
-      print -r -- "UI: app.devin.ai > Enterprise Settings > Consumption shows current-cycle Local Agent usage by product/user; Local Agent limits are API-managed."
       return 0
     fi
 
-    print -r -- "dag usage — per-user consumed vs Local Agent cap"
+    print -r -- "dag usage — enterprise consumption"
     print -r -- "  cycle: ${after_d} → ${before_d}   pool: ${pool} ACUs   generated: ${generated_at}"
-    local defshow
-    defshow=$(jq -r 'if .default_cap == null then "<unset>" else (.default_cap|tostring) end' <<<"$data")
-    print -r -- "  default per-user Local Agent cap: ${defshow}"
+    print -r -- "  User limits are budget-scoped; use dag budget-user <budget_id> <user_id>."
     print -r -- ""
 
     local rows
     rows=$(jq -r '
       def r1($x): (($x*10)|round)/10;
-      (["EMAIL","CONSUMED","CAP","USED%","SOURCE","STATE"]),
+      (["EMAIL","CONSUMED"]),
       (.rows[] | [
         .email,
-        (r1(.consumed)|tostring),
-        (if .cap == null then "∞" else (.cap|tostring) end),
-        (if .ratio == null then "—" else (r1(.ratio*100)|tostring) end),
-        .source,
-        .state
+        (r1(.consumed)|tostring)
       ]) | @tsv' <<<"$data")
     if (( top > 0 )); then
       rows=$(print -r -- "$rows" | head -n $(( top + 1 )))
@@ -658,10 +737,7 @@ dag_usage_report() {
     print -r -- "$rows" | column -t -s $'\t'
     print -r -- ""
 
-    jq -r '.totals |
-      "Totals: \(.users) users  consumed \((.total_consumed*10|round)/10)  sum_caps \(.sum_caps)  " +
-      "OVER \(.n_over)  NEAR \(.n_near)  DONOR \(.n_donor // 0)  UNLIMITED \(.n_unlimited)  BLOCKED \(.n_blocked)"' <<<"$data"
-    print -r -- "UI: app.devin.ai > Enterprise Settings > Consumption shows current-cycle Local Agent usage by product/user; Local Agent limits are API-managed."
+    jq -r '.totals | "Totals: \(.users) users  consumed \((.total_consumed*10|round)/10) ACUs"' <<<"$data"
     return 0
   } always {
     rm -rf "$work"

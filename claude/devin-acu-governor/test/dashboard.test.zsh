@@ -257,10 +257,12 @@ assert_eq "daily_run_rate" "50" "$(jqd .enterprise.daily_run_rate)"
 assert_eq "projected_cycle_total" "1550" "$(jqd .enterprise.projected_cycle_total)"
 assert_eq "projected_over_under" "22450" "$(jqd .enterprise.projected_over_under)"
 assert_eq "verdict" "UNDER" "$(jqd .enterprise.verdict)"
-assert_eq "capped user total" "550" "$(jqd '.cap_totals.effective_user_cycle_acu_limit')"
-assert_eq "capped user count" "4" "$(jqd '.cap_totals.capped_users')"
-assert_eq "uncapped user count" "0" "$(jqd '.cap_totals.uncapped_users')"
-assert_eq "zero user cap count" "1" "$(jqd '.cap_totals.zero_cap_users')"
+assert_eq "budget user limit scope" "budget" "$(jqd '.user_limit_scope')"
+assert_eq "budget cap totals are unknown" "null" "$(jqd '.cap_totals')"
+assert_eq "budget user caps are null" "true" \
+  "$(jq -r 'all(.users[]; .effective_cycle_acu_limit == null and .explicit_cycle_acu_limit == null and .default_cycle_acu_limit == null and .cap_source == null and .status == null and .raw_status == null and .donor == null and .headroom == null and .pct_limit == null and .forecast == null)' "${out_dir}/data.json")"
+assert_eq "budget org user-cap totals unknown" "true" \
+  "$(jq -r 'all(.orgs[]; .sum_explicit_user_caps == null and .user_cap_overcommit == null)' "${out_dir}/data.json")"
 assert_eq "split devin" "300" "$(jqd '.product_split[] | select(.product=="devin").acus')"
 assert_eq "split cascade" "900" "$(jqd '.product_split[] | select(.product=="cascade").acus')"
 assert_eq "split terminal" "240" "$(jqd '.product_split[] | select(.product=="terminal").acus')"
@@ -318,7 +320,7 @@ fi
 # 6c. Warnings are per-gate; uncapped Labs warns for both gates. Attribution
 #     gap surfaces only when org-attributed burn is below the enterprise total
 #     (fixture orgs sum past it, so no warning here).
-assert_eq "warnings count" "6" "$(jqd '.warnings | length')"
+assert_eq "warnings count excludes user caps" "5" "$(jqd '.warnings | length')"
 assert_contains "warning forecast_over org" "$(jqd '.warnings | join("|")')" "ML Local Agent is forecast"
 assert_contains "warning over org" "$(jqd '.warnings | join("|")')" "Sandbox Devin Cloud is OVER"
 assert_contains "warning uncapped local" "$(jqd '.warnings | join("|")')" "Labs has no Local Agent cycle cap"
@@ -336,69 +338,48 @@ else
   _ok
 fi
 
-# 6d. Attribution gap warning fires when enterprise burn exceeds org-attributed
-#     burn (users without billing_org_id).
+# 6d. Budget mode reports ACUs missing from organization totals without
+#     inferring why they are absent.
 out=$(FAKE_DAILY_BODY='{"total_acus":9595,"consumption_by_date":[{"date":1778918400,"acus":9595,"acus_by_product":{"devin":100,"cascade":9495,"terminal":0,"review":0}}]}' \
   run_dash --json-only --out "${tmpdir}/dash-attr" 2>&1); rc=$?
 assert_exit "attribution rc" 0 $rc
 attr() { jq -r "$1" "${tmpdir}/dash-attr/data.json" }
 assert_eq "attribution gap" "2000" "$(attr '.attribution.unattributed')"
-assert_contains "attribution warning" "$(attr '.warnings | join("|")')" "2000 ACUs (21% of enterprise burn) are attributed to no organization"
-
-# 7. User section includes each user's consumed ACUs and effective cap.
-assert_eq "user count" "4" "$(jqd '.users | length')"
-user_field() { jq -r --arg email "$1" ".users[] | select(.email==\$email)$2" "${out_dir}/data.json" }
-assert_eq "alice user id preserved" "email|alice" "$(user_field alice@example.com .user_id)"
-assert_eq "alice consumed" "120.25" "$(user_field alice@example.com .consumed)"
-assert_eq "alice explicit cap" "200" "$(user_field alice@example.com .effective_cycle_acu_limit)"
-assert_eq "alice cap source" "explicit" "$(user_field alice@example.com .cap_source)"
-# billing_org_id resolution, in priority order (fixture shapes exercise each):
-#   alice   — nested under local_agent (the live-API shape, verified 2026-08-10)
-#   bob     — top-level (older/legacy tolerance)
-#   chandra — nested alongside an explicit cap
-#   zero    — absent from acu-limits entirely: falls back to the roster's
-#             org-scoped role assignment (platform)
-assert_eq "alice billing org (nested)" "platform" "$(user_field alice@example.com .billing_org_id)"
-assert_eq "bob billing org (legacy top-level)" "research" "$(user_field bob@example.com .billing_org_id)"
-assert_eq "chandra billing org (nested)" "ml" "$(user_field chandra@example.com .billing_org_id)"
-assert_eq "zero billing org (roster fallback)" "platform" "$(user_field zero@example.com .billing_org_id)"
-assert_eq "bob consumed" "80" "$(user_field bob@example.com .consumed)"
-assert_eq "bob default cap" "100" "$(user_field bob@example.com .effective_cycle_acu_limit)"
-assert_eq "bob cap source" "default" "$(user_field bob@example.com .cap_source)"
-assert_eq "chandra status over" "over" "$(user_field chandra@example.com .status)"
-assert_eq "chandra headroom" "-10" "$(user_field chandra@example.com .headroom)"
-assert_contains "user warning over" "$(jqd '.warnings | join("|")')" "chandra@example.com"
-assert_eq "zero explicit cap" "0" "$(user_field zero@example.com .effective_cycle_acu_limit)"
-assert_eq "zero cap source" "explicit" "$(user_field zero@example.com .cap_source)"
-assert_eq "zero consumed" "0" "$(user_field zero@example.com .consumed)"
-assert_eq "zero status blocked" "blocked" "$(user_field zero@example.com .status)"
-if [[ "$(jqd '.warnings | join("|")')" == *zero@example.com* ]]; then
-  _fail "zero-usage blocked user should not be over-warning"
+assert_contains "budget attribution warning avoids guessed cause" "$(attr '.warnings | join("|")')" "2000 ACUs are not present in organization totals"
+if [[ "$(attr '.warnings | join("|")')" == *"users without billing_org_id"* ]]; then
+  _fail "budget attribution warning must not infer why ACUs are absent from org totals"
 else
   _ok
 fi
 
-# 7i. Per-user cycle-end forecast: linear run-rate projection + under/close/over
-#     verdict vs the effective cap. Fixture day 30 of 31.
+# 7. User section keeps consumption and affiliation without interpreting role
+#    membership as a budget assignment or legacy limit as an effective cap.
+assert_eq "user count" "4" "$(jqd '.users | length')"
+user_field() { jq -r --arg email "$1" ".users[] | select(.email==\$email)$2" "${out_dir}/data.json" }
+assert_eq "alice user id preserved" "email|alice" "$(user_field alice@example.com .user_id)"
+assert_eq "alice consumed" "120.25" "$(user_field alice@example.com .consumed)"
+assert_eq "alice unique role affiliation" "platform" "$(user_field alice@example.com .billing_org_id)"
+assert_eq "bob unique role affiliation" "research" "$(user_field bob@example.com .billing_org_id)"
+assert_eq "chandra unique role affiliation" "ml" "$(user_field chandra@example.com .billing_org_id)"
+assert_eq "zero unique role affiliation" "platform" "$(user_field zero@example.com .billing_org_id)"
+assert_eq "bob consumed" "80" "$(user_field bob@example.com .consumed)"
+assert_eq "zero consumed" "0" "$(user_field zero@example.com .consumed)"
+assert_eq "user cap headroom unknown" "null" "$(user_field alice@example.com .headroom)"
+assert_eq "user cap source unknown" "null" "$(user_field alice@example.com .cap_source)"
+assert_eq "user pressure status unknown" "null" "$(user_field chandra@example.com .status)"
+if [[ "$(jqd '.warnings | join("|")')" == *"user cap"* || "$(jqd '.warnings | join("|")')" == *chandra@example.com* ]]; then
+  _fail "budget-mode snapshot must not emit user-cap warnings"
+else
+  _ok
+fi
+
+# 7i. Per-user consumption projections remain available, but cap forecasts are
+#     unknown while budget-scoped user policies are read on demand.
 assert_eq "alice run rate" "4.01" "$(user_field alice@example.com .daily_run_rate)"
 assert_eq "alice projected" "124.26" "$(user_field alice@example.com .projected)"
-assert_eq "alice forecast under" "under" "$(user_field alice@example.com .forecast)"
+assert_eq "alice cap forecast unknown" "null" "$(user_field alice@example.com .forecast)"
 assert_eq "bob projected" "82.67" "$(user_field bob@example.com .projected)"
-assert_eq "bob forecast under" "under" "$(user_field bob@example.com .forecast)"
 assert_eq "chandra projected" "268.67" "$(user_field chandra@example.com .projected)"
-assert_eq "chandra forecast over" "over" "$(user_field chandra@example.com .forecast)"
-assert_eq "zero forecast under" "under" "$(user_field zero@example.com .forecast)"
-
-# 7i-bis. "close" branch: with every explicit user cap forced to 130, alice's
-#         projection (124.26) lands inside the last 15% of the cap (>= 110.5,
-#         <= 130) → close; chandra (268.67) stays over; bob (82.67) stays under.
-out=$(FAKE_USER_LIMIT_BODY='{"local_agent":{"cycle_acu_limit":130}}' \
-  run_dash --json-only --out "${tmpdir}/dash-forecast-close" 2>&1); rc=$?
-assert_exit "forecast close rc" 0 $rc
-fcl() { jq -r --arg email "$1" ".users[] | select(.email==\$email)$2" "${tmpdir}/dash-forecast-close/data.json" }
-assert_eq "forecast close alice" "close" "$(fcl alice@example.com .forecast)"
-assert_eq "forecast close chandra still over" "over" "$(fcl chandra@example.com .forecast)"
-assert_eq "forecast close bob still under" "under" "$(fcl bob@example.com .forecast)"
 
 # 7e. Per-user detail data: daily series with both date forms + product split.
 assert_eq "alice daily count" "2" "$(user_field alice@example.com '.daily | length')"
@@ -625,10 +606,6 @@ out=$(FAKE_USER_DAILY_CODE=500 FAKE_USER_DAILY_BODY='{"detail":"user daily down"
   run_dash --no-open --out "${tmpdir}/dash-err-user-daily" 2>&1); rc=$?
 if (( rc != 0 )); then _ok; else _fail "user daily failure must exit non-zero"; fi
 assert_contains "user daily error body" "$out" '{"detail":"user daily down"}'
-out=$(FAKE_USER_LIMIT_CODE=500 FAKE_USER_LIMIT_BODY='{"detail":"user limit down"}' \
-  run_dash --no-open --out "${tmpdir}/dash-err-user-limit" 2>&1); rc=$?
-if (( rc != 0 )); then _ok; else _fail "user limit failure must exit non-zero"; fi
-assert_contains "user limit error body" "$out" '{"detail":"user limit down"}'
 
 # 8c. Invalid JSON in a 200 body fails loudly — must never zero an org silently.
 out=$(FAKE_ORG_DAILY_BODY='not json' run_dash --no-open --out "${tmpdir}/dash-err5" 2>&1); rc=$?
@@ -640,51 +617,13 @@ out=$(FAKE_CURL_RC=18 run_dash --no-open --out "${tmpdir}/dash-err6" 2>&1); rc=$
 if (( rc != 0 )); then _ok; else _fail "curl transport failure must exit non-zero"; fi
 assert_contains "curl rc reported" "$out" "curl exit 18"
 
-# 8e. Transient 504 on a per-user ACU-limit endpoint recovers on retry:
-#     dashboard exits 0 and that user's EXPLICIT cap survives (not degraded).
-cnt="${tmpdir}/t-recover.cnt"; rm -f "$cnt"
-out=$(FAKE_TRANSIENT_URL="email%7Calice/consumption/acu-limits" FAKE_TRANSIENT_TIMES=2 \
-  FAKE_TRANSIENT_CODE=504 TRANSIENT_COUNTER="$cnt" DAG_FETCH_RETRIES=3 DAG_FETCH_RETRY_SLEEP=0 \
-  run_dash --no-open --out "${tmpdir}/dash-504-recover" 2>&1); rc=$?
-assert_exit "504 recover rc" 0 $rc
-assert_contains "504 retry logged" "$out" "transient; retry"
-assert_eq "504 recover attempts" "2" "$(cat "$cnt")"
-ufr() { jq -r --arg e "$1" ".users[] | select(.email==\$e)$2" "${tmpdir}/dash-504-recover/data.json" }
-assert_eq "504 recover alice cap" "200" "$(ufr alice@example.com .effective_cycle_acu_limit)"
-assert_eq "504 recover alice source" "explicit" "$(ufr alice@example.com .cap_source)"
-
-# 8f. Persistent 504 on a per-user ACU-limit endpoint degrades gracefully:
-#     dashboard still exits 0; that user falls back to the default cap.
-cnt="${tmpdir}/t-degrade.cnt"; rm -f "$cnt"
-out=$(FAKE_TRANSIENT_URL="email%7Calice/consumption/acu-limits" FAKE_TRANSIENT_TIMES=-1 \
-  FAKE_TRANSIENT_CODE=504 TRANSIENT_COUNTER="$cnt" DAG_FETCH_RETRIES=2 DAG_FETCH_RETRY_SLEEP=0 \
-  run_dash --no-open --out "${tmpdir}/dash-504-degrade" 2>&1); rc=$?
-assert_exit "504 degrade rc" 0 $rc
-assert_contains "504 degrade warned" "$out" "using default cap"
-udg() { jq -r --arg e "$1" ".users[] | select(.email==\$e)$2" "${tmpdir}/dash-504-degrade/data.json" }
-assert_eq "504 degrade alice cap" "100" "$(udg alice@example.com .effective_cycle_acu_limit)"
-assert_eq "504 degrade alice source" "default" "$(udg alice@example.com .cap_source)"
-if [[ -f "${tmpdir}/dash-504-degrade/index.html" ]]; then _ok; else _fail "degraded run staged no app"; fi
-
-# 8g. Persistent 504 on the default ACU-limit endpoint degrades: users without an
-#     explicit cap show uncapped; the dashboard still renders.
-cnt="${tmpdir}/t-defdeg.cnt"; rm -f "$cnt"
-out=$(FAKE_TRANSIENT_URL="users/consumption/acu-limits" FAKE_TRANSIENT_TIMES=-1 \
-  FAKE_TRANSIENT_CODE=504 TRANSIENT_COUNTER="$cnt" DAG_FETCH_RETRIES=2 DAG_FETCH_RETRY_SLEEP=0 \
-  run_dash --no-open --out "${tmpdir}/dash-504-defdeg" 2>&1); rc=$?
-assert_exit "504 default-limit degrade rc" 0 $rc
-assert_contains "504 default-limit warned" "$out" "default ACU-limit endpoint unavailable"
-udd() { jq -r --arg e "$1" ".users[] | select(.email==\$e)$2" "${tmpdir}/dash-504-defdeg/data.json" }
-assert_eq "504 default-limit bob uncapped" "uncapped" "$(udd bob@example.com .status)"
-assert_eq "504 default-limit bob forecast null" "null" "$(udd bob@example.com .forecast)"
-assert_eq "504 default-limit alice explicit kept" "explicit" "$(udd alice@example.com .cap_source)"
-
-# 8h. A hard 500 (not a gateway-timeout class) on a per-user limit stays FATAL —
-#     retry/degrade applies only to transient 429/502/503/504, not real errors.
-out=$(FAKE_USER_LIMIT_CODE=500 FAKE_USER_LIMIT_BODY='{"detail":"hard 500"}' \
-  run_dash --no-open --out "${tmpdir}/dash-hard500" 2>&1); rc=$?
-if (( rc != 0 )); then _ok; else _fail "hard 500 on user limit must stay fatal"; fi
-if [[ "$out" == *"transient; retry"* ]]; then _fail "500 was retried as transient"; else _ok; fi
+# 8e. The dashboard does not call account-wide/per-user legacy limit endpoints.
+if grep -E 'v3beta1/enterprise/users/.*/consumption/acu-limits|v3beta1/enterprise/users/consumption/acu-limits' \
+  "${tmpdir}/curl-urls.log" >/dev/null; then
+  _fail "dashboard called a legacy user-limit endpoint"
+else
+  _ok
+fi
 
 # 8h2. Persistent 504 on an ORG acu-limits endpoint degrades gracefully: that
 #      org falls back to the v3 cloud cap (Local Agent shows uncapped); the
@@ -700,7 +639,17 @@ assert_eq "org-limit degrade cloud fallback" "500" "$(old ics-like .cloud.limit)
 assert_eq "org-limit degrade local uncapped" "null" "$(old ics-like .local.limit)"
 assert_eq "org-limit degrade others intact" "1000" "$(old sandbox .local.limit)"
 
-# 8h3. A hard 500 on an org acu-limits endpoint stays fatal.
+# 8h3. Legacy org-limit 409 means the org has no independent legacy gate under
+#     shared budget policy; don't use the deprecated roster cap as a fallback.
+out=$(FAKE_ORG_LIMIT_CODE=409 run_dash --no-open --out "${tmpdir}/dash-orglim-409" 2>&1); rc=$?
+assert_exit "org-limit 409 keeps dashboard available" 0 $rc
+legacy409() { jq -r --arg id "$1" ".orgs[] | select(.org_id==\$id)$2" "${tmpdir}/dash-orglim-409/data.json" }
+assert_eq "org-limit 409 row marked unavailable" "unavailable" "$(legacy409 ics-like .local.status)"
+assert_eq "org-limit 409 cloud unavailable" "unavailable" "$(legacy409 ics-like .cloud.status)"
+assert_eq "org-limit 409 no roster cap fallback" "null" "$(legacy409 ics-like .cloud.limit)"
+if [[ -f "${tmpdir}/dash-orglim-409/index.html" ]]; then _ok; else _fail "409 run failed to stage the dashboard"; fi
+
+# 8h4. A hard 500 on an org acu-limits endpoint stays fatal.
 out=$(FAKE_ORG_LIMIT_CODE=500 FAKE_ORG_LIMIT_BODY='{"detail":"org limits down"}' \
   run_dash --no-open --out "${tmpdir}/dash-orglim-hard" 2>&1); rc=$?
 if (( rc != 0 )); then _ok; else _fail "hard 500 on org limits must stay fatal"; fi
@@ -1020,9 +969,8 @@ else
   _ok
 fi
 
-# 19b. Donor record (cycle-scoped): a current-cycle donor whose usage is under
-#      85% of their pre-reduction baseline cap shows 'donor', not over — and
-#      drops out of the OVER warning list. Non-suppressed rows keep raw status.
+# 19b. Donor state is no longer read by the budget-scoped collector; writing a
+#      legacy donor file cannot classify user rows or affect cap warnings.
 donor_state="${tmpdir}/state"
 mkdir -p "$donor_state"
 cat > "${donor_state}/donors.json" <<'EOF'
@@ -1040,25 +988,17 @@ EOF
 out=$(run_dash --json-only --out "${tmpdir}/dash-donor" 2>&1); rc=$?
 assert_exit "donor rc" 0 $rc
 dnf() { jq -r --arg e "$1" ".users[] | select(.email==\$e)$2" "${tmpdir}/dash-donor/data.json" }
-# chandra: consumed 260, cap 250 -> raw over; 260 < 0.85*500 -> suppressed donor.
-assert_eq "donor status" "donor" "$(dnf chandra@example.com .status)"
-assert_eq "donor raw status kept" "over" "$(dnf chandra@example.com .raw_status)"
-assert_eq "donor baseline" "500" "$(dnf chandra@example.com .donor.baseline_cap)"
-assert_eq "donor given total" "250" "$(dnf chandra@example.com .donor.given_total)"
-assert_eq "donor suppressed flag" "true" "$(dnf chandra@example.com .donor.suppressed)"
+assert_eq "budget mode donor status unknown" "null" "$(dnf chandra@example.com .status)"
+assert_eq "budget mode raw status unknown" "null" "$(dnf chandra@example.com .raw_status)"
+assert_eq "budget mode donor data omitted" "null" "$(dnf chandra@example.com .donor)"
 if [[ "$(jq -r '.warnings | join("|")' "${tmpdir}/dash-donor/data.json")" == *chandra@example.com* ]]; then
-  _fail "suppressed donor must not appear in OVER warnings"
+  _fail "budget-mode user must not appear in cap warnings"
 else
   _ok
 fi
-# alice: raw status ok (120.25/200) -> donor entry recorded but NOT suppressed.
-assert_eq "donor non-band status untouched" "ok" "$(dnf alice@example.com .status)"
-assert_eq "donor non-band suppressed flag" "false" "$(dnf alice@example.com .donor.suppressed)"
-# bob has no donor entry -> donor null.
-assert_eq "non-donor field null" "null" "$(dnf bob@example.com .donor)"
+assert_eq "legacy donor does not alter alice status" "null" "$(dnf alice@example.com .status)"
 
-# 19c. High-usage donor is NOT suppressed: consumed >= 0.85 * baseline keeps the
-#      real over badge (baseline 260 -> threshold 221 < 260 consumed).
+# 19c. Different donor contents still cannot create user pressure state.
 cat > "${donor_state}/donors.json" <<'EOF'
 {"cycle_start": 1778918400, "cycle_end": 1781596800, "updated": "2026-06-14T00:00:00Z",
  "donors": {"chandra@example.com": {"user_id": "okta|Team|chandra", "baseline_cap": 260,
@@ -1068,12 +1008,10 @@ EOF
 out=$(run_dash --json-only --out "${tmpdir}/dash-donor-hot" 2>&1); rc=$?
 assert_exit "donor hot rc" 0 $rc
 dhf() { jq -r --arg e "$1" ".users[] | select(.email==\$e)$2" "${tmpdir}/dash-donor-hot/data.json" }
-assert_eq "hot donor stays over" "over" "$(dhf chandra@example.com .status)"
-assert_eq "hot donor suppressed flag" "false" "$(dhf chandra@example.com .donor.suppressed)"
-assert_contains "hot donor still warns" "$(jq -r '.warnings | join("|")' "${tmpdir}/dash-donor-hot/data.json")" "chandra@example.com"
+assert_eq "hot donor does not affect status" "null" "$(dhf chandra@example.com .status)"
+assert_eq "hot donor data omitted" "null" "$(dhf chandra@example.com .donor)"
 
-# 19d. Stale donor record (previous cycle) is ignored entirely — this is the
-#      billing-cycle wipe: after the cycle rolls, old donor state is dead data.
+# 19d. Stale donor files are also irrelevant to budget-mode snapshots.
 cat > "${donor_state}/donors.json" <<'EOF'
 {"cycle_start": 999, "cycle_end": 1778918400, "updated": "2026-05-01T00:00:00Z",
  "donors": {"chandra@example.com": {"user_id": "okta|Team|chandra", "baseline_cap": 500,
@@ -1083,19 +1021,23 @@ EOF
 out=$(run_dash --json-only --out "${tmpdir}/dash-donor-stale" 2>&1); rc=$?
 assert_exit "donor stale rc" 0 $rc
 dsf() { jq -r --arg e "$1" ".users[] | select(.email==\$e)$2" "${tmpdir}/dash-donor-stale/data.json" }
-assert_eq "stale donor status over" "over" "$(dsf chandra@example.com .status)"
+assert_eq "stale donor status unknown" "null" "$(dsf chandra@example.com .status)"
 assert_eq "stale donor field null" "null" "$(dsf chandra@example.com .donor)"
-assert_contains "stale donor warns again" "$(jq -r '.warnings | join("|")' "${tmpdir}/dash-donor-stale/data.json")" "chandra@example.com"
+if [[ "$(jq -r '.warnings | join("|")' "${tmpdir}/dash-donor-stale/data.json")" == *chandra@example.com* ]]; then
+  _fail "stale donor file must not create user warnings"
+else
+  _ok
+fi
 
-# 19e. Invalid donor record JSON degrades to "no record" without failing.
+# 19e. Invalid legacy donor file is not read and does not fail the dashboard.
 print -r -- 'not json' > "${donor_state}/donors.json"
 out=$(run_dash --json-only --out "${tmpdir}/dash-donor-bad" 2>&1); rc=$?
 assert_exit "donor bad rc" 0 $rc
-assert_eq "bad donor record ignored" "over" \
+assert_eq "bad donor record leaves status unknown" "null" \
   "$(jq -r '.users[] | select(.email=="chandra@example.com").status' "${tmpdir}/dash-donor-bad/data.json")"
 rm -f "${donor_state}/donors.json"
 
-# 19f. Web app surfaces the donor status: filter chip, badge color, donor note.
+# 19f. Legacy fixture support remains available to app components.
 assert_contains "user table donor status chip" "$user_table_src_body" "'donor'"
 assert_contains "types donor status" "$(<"${script_dir}/../web/dashboard-app/src/types.ts")" "'donor'"
 assert_contains "css donor badge" "$(<"${script_dir}/../web/dashboard-app/src/app.css")" ".badge-donor"

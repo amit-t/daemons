@@ -9,6 +9,7 @@ import {
 } from '../budgetMath'
 import { fmt } from '../format'
 import type { Budget, BudgetDetail, OrgRow } from '../types'
+import { BudgetUserPolicy } from './BudgetUserPolicy'
 
 interface Props {
   budgets: Budget[]
@@ -490,6 +491,7 @@ function BudgetDetailPanel({
         <section className="panel"><h2 className="panel-title">Budget policy</h2><dl className="budget-facts"><dt>Parent</dt><dd>{budget.parent_budget_id ?? 'Account root'}</dd><dt>Monthly</dt><dd>{limit(budget.cycle_acu_limit)}</dd><dt>Temporary</dt><dd>{limit(budget.temporary_cycle_acu_limit)}</dd><dt>Organizations</dt><dd>{budget.org_ids?.length ?? 0}</dd></dl></section>
         <section className="panel"><h2 className="panel-title">Linked organizations</h2><div className="org-tabs">{(budget.org_ids ?? []).map((id) => <a key={id} className="org-tab" href={`#/org/${encodeURIComponent(id)}`}>{orgs.find((org) => org.org_id === id)?.name ?? id}</a>)}</div></section>
       </div>
+      {budget.status === 'active' && <BudgetUserPolicy key={budget.budget_id} budget={budget} />}
       {managementError && <ManagementError message={managementError} />}
       <div className="panel-grid">
         <section className="management-section">

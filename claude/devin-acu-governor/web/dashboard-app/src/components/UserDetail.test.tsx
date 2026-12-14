@@ -95,4 +95,36 @@ describe('UserDetail billing org line', () => {
 
     expect(screen.queryByText(/^org:/)).not.toBeInTheDocument()
   })
+
+  test('budget mode hides user-cap indicators but keeps consumed ACUs', () => {
+    const scoped: UserRow = {
+      ...alice,
+      explicit_cycle_acu_limit: null,
+      default_cycle_acu_limit: null,
+      effective_cycle_acu_limit: null,
+      cap_source: null,
+      headroom: null,
+      pct_limit: null,
+      status: null,
+      raw_status: null,
+      donor: null,
+      forecast: null,
+    }
+    render(
+      <UserDetail
+        user={scoped}
+        cycle={cycle}
+        modelAnalytics={modelAnalytics}
+        orgs={[platformOrg]}
+        budgetUserLimits
+        onClose={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByText('42')).toBeInTheDocument()
+    expect(screen.queryByText('Headroom')).not.toBeInTheDocument()
+    expect(screen.queryByText('Status')).not.toBeInTheDocument()
+    expect(screen.queryByText(/cap pace/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Recorded donor this cycle/)).not.toBeInTheDocument()
+  })
 })

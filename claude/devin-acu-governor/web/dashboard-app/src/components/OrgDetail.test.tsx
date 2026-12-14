@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import '@testing-library/jest-dom/vitest'
 import { OrgDetail } from './OrgDetail'
+import { OrgTable } from './OrgTable'
 import type { CloudSessionsInfo, CycleInfo, ModelAnalyticsInfo, OrgRow, UserRow } from '../types'
 
 // jsdom has no ResizeObserver; recharts' ResponsiveContainer needs one.
@@ -152,17 +153,18 @@ const cloudSessions: CloudSessionsInfo = {
   ],
 }
 
-function setup(overrides?: { cloudSessions?: CloudSessionsInfo | undefined }) {
+function setup(overrides?: { cloudSessions?: CloudSessionsInfo | undefined; budgetUserLimits?: boolean; users?: UserRow[] }) {
   const onBack = vi.fn()
   const onSelectUser = vi.fn()
   const user = userEvent.setup()
   render(
     <OrgDetail
       org={org}
-      users={[alice, bob]}
+      users={overrides?.users ?? [alice, bob]}
       cycle={cycle}
       cloudSessions={overrides && 'cloudSessions' in overrides ? overrides.cloudSessions : cloudSessions}
       modelAnalytics={modelAnalytics}
+      budgetUserLimits={overrides?.budgetUserLimits}
       onBack={onBack}
       onSelectUser={onSelectUser}
     />,
@@ -180,6 +182,20 @@ describe('OrgDetail page', () => {
     setup()
     expect(screen.getByText('Alice Example')).toBeInTheDocument()
     expect(screen.queryByText('Bob Example')).not.toBeInTheDocument()
+  })
+
+  test('budget mode labels affiliation and hides member cap pressure', () => {
+    setup({ budgetUserLimits: true })
+    const heading = screen.getByText('Members · org affiliation, not budget scope')
+    const membersPanel = heading.closest('section.panel')
+    expect(membersPanel).not.toBeNull()
+    expect(within(membersPanel as HTMLElement).queryByRole('columnheader', { name: '% of cap' })).not.toBeInTheDocument()
+    expect(within(membersPanel as HTMLElement).queryByRole('columnheader', { name: 'Status' })).not.toBeInTheDocument()
+  })
+
+  test('budget mode explains when no unambiguous org affiliation is available', () => {
+    setup({ budgetUserLimits: true, users: [] })
+    expect(screen.getByText('No members with an unambiguous affiliation in this snapshot.')).toBeInTheDocument()
   })
 
   test('sessions table shows only this org, service sessions included', () => {
@@ -242,5 +258,25 @@ describe('OrgDetail page', () => {
   test('sessions API unavailable shows the degraded hint', () => {
     setup({ cloudSessions: { available: false, items: [] } })
     expect(screen.getByText(/sessions API unavailable when this snapshot/)).toBeInTheDocument()
+  })
+})
+
+describe('legacy org-limit unavailability', () => {
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+  })
+
+  test('org list distinguishes a 409 legacy limit from an uncapped gate', () => {
+    const unavailable: OrgRow = {
+      ...org,
+      local: { ...org.local, limit: null, pct_limit: null, status: 'unavailable' },
+      cloud: { ...org.cloud, limit: null, pct_limit: null, status: 'unavailable' },
+      status: 'unavailable',
+    }
+    render(<OrgTable orgs={[unavailable]} onSelect={vi.fn()} />)
+
+    expect(screen.getAllByText('legacy unavailable')).toHaveLength(2)
+    expect(screen.getByRole('button', { name: /unavailable/i })).toBeInTheDocument()
   })
 })

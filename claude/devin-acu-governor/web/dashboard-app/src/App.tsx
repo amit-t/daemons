@@ -69,6 +69,7 @@ export default function App() {
   }
 
   const { enterprise: ent, cycle, refresh } = data
+  const budgetUserLimits = data.user_limit_scope === 'budget'
   const selectedUser = selectedUserId
     ? (data.users.find((u) => u.user_id === selectedUserId) ?? null)
     : null
@@ -86,7 +87,6 @@ export default function App() {
       : null
   const cyclePct = Math.min(100, (cycle.elapsed_days / cycle.cycle_days) * 100)
   const burnPct = data.pool > 0 ? Math.min(100, (ent.consumed / data.pool) * 100) : 0
-  const capTotals = data.cap_totals
   const orgCaps = orgCapTotals(data.orgs, data.pool)
 
   const overview = (
@@ -106,19 +106,22 @@ export default function App() {
           <div className="card-value">{fmt(ent.daily_run_rate)}</div>
           <div className="card-sub">ACUs / day</div>
         </div>
-        <div className="card accent">
-          <div className="card-label">Capped user total</div>
-          <div className="card-value">{fmt(data.cap_totals.effective_user_cycle_acu_limit)}</div>
-          <div className="card-sub">
-            if {capTotals.capped_users} capped user{capTotals.capped_users === 1 ? '' : 's'} use full cap
-            {capTotals.uncapped_users > 0 ? ` · ${capTotals.uncapped_users} uncapped` : ''}
+        {!budgetUserLimits && data.cap_totals && (
+          <div className="card accent">
+            <div className="card-label">Capped user total</div>
+            <div className="card-value">{fmt(data.cap_totals.effective_user_cycle_acu_limit)}</div>
+            <div className="card-sub">
+              if {data.cap_totals.capped_users} capped user{data.cap_totals.capped_users === 1 ? '' : 's'} use full cap
+              {data.cap_totals.uncapped_users > 0 ? ` · ${data.cap_totals.uncapped_users} uncapped` : ''}
+            </div>
           </div>
-        </div>
+        )}
         <div className={`card ${orgCaps.over_ceiling || orgCaps.uncapped_orgs > 0 ? 'bad' : 'accent'}`}>
-          <div className="card-label">Capped org total</div>
+          <div className="card-label">{budgetUserLimits ? 'Legacy org gates' : 'Capped org total'}</div>
           <div className="card-value">{fmt(orgCaps.limit_total)}</div>
           <div className="card-sub">
-            local + cloud gates, every org · {orgCaps.capped_orgs} capped org{orgCaps.capped_orgs === 1 ? '' : 's'}
+            {budgetUserLimits ? 'Known local + cloud gate caps' : 'local + cloud gates, every org'} · {orgCaps.capped_orgs} capped org{orgCaps.capped_orgs === 1 ? '' : 's'}
+            {orgCaps.unavailable_orgs > 0 ? ` · ${orgCaps.unavailable_orgs} unavailable` : ''}
             {orgCaps.uncapped_orgs > 0 ? ` · ${orgCaps.uncapped_orgs} uncapped (ceiling unenforceable)` : ''}
             {orgCaps.ceiling_headroom != null
               ? orgCaps.over_ceiling
@@ -147,8 +150,14 @@ export default function App() {
           <BurnChart daily={data.daily} cycle={cycle} />
         </section>
         <section className="panel">
-          <h2 className="panel-title">User split</h2>
-          <UserSplitPanel users={data.users} />
+          {budgetUserLimits ? (
+            <p>User limits are per budget. <a href="#/budgets">Open Budgets to inspect a user's policy.</a></p>
+          ) : (
+            <>
+              <h2 className="panel-title">User split</h2>
+              <UserSplitPanel users={data.users} />
+            </>
+          )}
         </section>
       </div>
 
@@ -156,7 +165,9 @@ export default function App() {
         <h2 className="panel-title">Warnings</h2>
         <ul className="warnings">
           {data.warnings.length === 0 ? (
-            <li className="empty">None — every org and user within cap and forecast.</li>
+            <li className="empty">
+              {budgetUserLimits ? 'No org warnings.' : 'None — every org and user within cap and forecast.'}
+            </li>
           ) : (
             data.warnings.map((w) => <li key={w}>{w}</li>)
           )}
@@ -201,6 +212,7 @@ export default function App() {
           cycle={cycle}
           cloudSessions={data.cloud_sessions}
           modelAnalytics={data.model_analytics}
+          budgetUserLimits={budgetUserLimits}
           outputAnalytics={outputAnalytics}
           onBack={() => {
             window.location.hash = '#/orgs'
@@ -225,6 +237,7 @@ export default function App() {
       <UserTable
         users={data.users}
         orgs={data.orgs}
+        budgetUserLimits={budgetUserLimits}
         onSelect={(u) => {
           setOutputPeriod('current')
           setSelectedUserId(u.user_id)
@@ -303,6 +316,7 @@ export default function App() {
           outputPeriod={outputPeriod}
           onOutputPeriodChange={setOutputPeriod}
           orgs={data.orgs}
+          budgetUserLimits={budgetUserLimits}
           onClose={() => setSelectedUserId(null)}
         />
       )}

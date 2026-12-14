@@ -15,6 +15,24 @@ EOF
 chmod +x "${tmpdir}/bin/security"
 
 run_dag() { PATH="${tmpdir}/bin:$PATH" DAG_PRINT_PROMPT=1 DEVIN_COG_KEY=test-cog-key DEVIN_SERVICE_KEY=test-ws-key zsh "$dag" "$@" }
+agent_marker="${tmpdir}/agent-launched"
+api_marker="${tmpdir}/api-contacted"
+cat > "${tmpdir}/bin/fake-agent" <<'EOF'
+#!/usr/bin/env zsh
+print -r -- launched >> "$DAG_TEST_AGENT_MARKER"
+curl https://api.example.invalid/probe
+EOF
+cat > "${tmpdir}/bin/curl" <<'EOF'
+#!/usr/bin/env zsh
+print -r -- "$*" >> "$DAG_TEST_API_MARKER"
+print -rn -- 200
+EOF
+chmod +x "${tmpdir}/bin/fake-agent" "${tmpdir}/bin/curl"
+run_dag_blocked() {
+  PATH="${tmpdir}/bin:$PATH" DAG_LAUNCHER="${tmpdir}/bin/fake-agent" \
+    DAG_TEST_AGENT_MARKER="$agent_marker" DAG_TEST_API_MARKER="$api_marker" \
+    DEVIN_COG_KEY=test-cog-key DEVIN_SERVICE_KEY=test-ws-key zsh "$dag" "$@"
+}
 
 # 1. No args -> usage, exit 2.
 out=$(run_dag 2>&1); rc=$?
@@ -23,7 +41,8 @@ assert_contains "noargs usage" "$out" "Usage:"
 assert_contains "usage global command" "$out" "dag set limit global [local|cloud] <acus>"
 assert_contains "usage slgl shorthand" "$out" "dag slgl <acus>"
 assert_contains "usage slgc shorthand" "$out" "dag slgc <acus>"
-assert_contains "usage targeted set-limits command" "$out" "dag set-limits <email>"
+assert_contains "usage budget-user command" "$out" "dag budget-user <budget_id> <user_id>"
+assert_contains "usage retired migration" "$out" "Legacy account-wide user allocation is retired"
 assert_contains "usage all commands" "$out" "dag all commands [task...]"
 assert_contains "usage group command" "$out" "dag usage --group"
 assert_contains "status group command" "$out" "dag status --group"
@@ -65,14 +84,65 @@ done
 out=$(run_dag budgets extra 2>&1); rc=$?
 assert_exit "budgets args" 2 $rc
 
-# 4. boost arg validation (amount now optional; bare boost = boost all).
-out=$(run_dag boost); rc=$?; assert_exit "boost noargs = boost all" 0 $rc
-assert_contains "boost noargs playbook" "$out" "# Playbook: boost all"
-out=$(run_dag boost not-an-email 50 2>&1); rc=$?; assert_exit "boost bad email" 2 $rc
-out=$(run_dag boost a@b.co xx 2>&1); rc=$?; assert_exit "boost bad amount" 2 $rc
-out=$(run_dag boost a@b.co 2>&1); rc=$?; assert_exit "boost no amount ok" 0 $rc
-assert_contains "boost no amount recommend" "$out" "derive the recommendation from the user's run-rate projection"
-assert_contains "boost no amount planning only" "$out" "planning input only, not write authorization"
+# Scoped user-policy command: exact IDs stay context data, and zero is normalized in base 10.
+out=$(run_dag budget-user 'budget|child' 'auth0|alice'); rc=$?
+assert_exit "budget-user read rc" 0 $rc
+assert_contains "budget-user playbook" "$out" "# Playbook: budget-user"
+assert_contains "budget-user exact budget" "$out" "budget ID: budget|child"
+assert_contains "budget-user exact user" "$out" "user ID: auth0|alice"
+assert_contains "budget-user read mode" "$out" "mode: read-only"
+assert_contains "budget-user read value" "$out" "JSON value: null"
+assert_contains "budget-user write confirmation contract" "$out" "CONFIRM DAG WRITE"
+out=$(run_dag budget-user budget-1 'auth0|alice' permanent 000000000); rc=$?
+assert_exit "budget-user permanent rc" 0 $rc
+assert_contains "budget-user permanent mode" "$out" "mode: permanent"
+assert_contains "budget-user permanent zero" "$out" "JSON value: 0"
+out=$(run_dag budget-user budget-1 'auth0|alice' temporary 000000123); rc=$?
+assert_exit "budget-user temporary rc" 0 $rc
+assert_contains "budget-user temporary normalized" "$out" "JSON value: 123"
+out=$(run_dag budget-user budget-1 'auth0|alice' clear); rc=$?
+assert_exit "budget-user clear rc" 0 $rc
+assert_contains "budget-user clear value" "$out" "JSON value: null"
+budget_user_usage='usage: dag budget-user <budget_id> <user_id> [permanent <acus>|temporary <acus>|clear]'
+for bad_args in \
+  "" \
+  "budget-1" \
+  "budget-1 auth0|alice permanent" \
+  "budget-1 auth0|alice clear 1" \
+  "budget-1 auth0|alice unknown 1" \
+  "budget-1 auth0|alice permanent +1" \
+  "budget-1 auth0|alice temporary -1" \
+  "budget-1 auth0|alice temporary 1.5" \
+  "budget-1 auth0|alice permanent 1234567890" \
+  "budget-1 auth0|alice temporary １２"; do
+  out=$(run_dag budget-user ${(z)bad_args} 2>&1); rc=$?
+  assert_exit "budget-user bad args ${bad_args}" 2 $rc
+  assert_contains "budget-user usage ${bad_args}" "$out" "$budget_user_usage"
+done
+for invalid_id in '' -option . .. 'bad/id' 'bad?query' 'bad#fragment' $'bad\nid' $'bad\tid'; do
+  out=$(run_dag budget-user "$invalid_id" 'auth0|alice' 2>&1); rc=$?
+  assert_exit "budget-user invalid budget ID" 2 $rc
+  assert_contains "budget-user invalid budget usage" "$out" "$budget_user_usage"
+  out=$(run_dag budget-user budget-1 "$invalid_id" 2>&1); rc=$?
+  assert_exit "budget-user invalid user ID" 2 $rc
+  assert_contains "budget-user invalid user usage" "$out" "$budget_user_usage"
+done
+
+# Every retired account-wide mutation alias exits before key lookup, agent launch, or HTTP.
+typeset -a retired_routes=(
+  "set-limits" "set-limits alice@example.com" "set-limits-new" "flat-cap 100"
+  "new-cycle" "boost" "boost alice@example.com" "boost all" "boost over"
+  "boost warning" "boost critical" "boost.org org-1" "boost-org org-1"
+  "boost-all" "over" "warning" "critical"
+)
+for route in "${retired_routes[@]}"; do
+  out=$(run_dag_blocked ${(z)route} 2>&1); rc=$?
+  assert_exit "retired route ${route}" 2 $rc
+  assert_contains "retired route diagnostic ${route}" "$out" "legacy account-wide user allocation is retired"
+  assert_contains "retired route pointer ${route}" "$out" "dag budget-user"
+done
+if [[ -e "$agent_marker" ]]; then _fail "retired route launched an agent"; else _ok; fi
+if [[ -e "$api_marker" ]]; then _fail "retired route contacted an API"; else _ok; fi
 
 # 4a. Global user-memory instructions are included in every agent prompt.
 memhome="${tmpdir}/memhome"
@@ -103,75 +173,6 @@ mkdir -p "$missinghome"
 out=$(HOME="$missinghome" PATH="${tmpdir}/bin:$PATH" DAG_PRINT_PROMPT=1 DEVIN_COG_KEY=test-cog-key DEVIN_SERVICE_KEY=test-ws-key zsh "$dag" status); rc=$?
 assert_exit "missing global memory rc" 0 $rc
 if [[ "$out" == *"## Global user instructions"* ]]; then _fail "missing global memory added section"; else _ok; fi
-
-# 5. set-limits prompt assembly: contains common contract, playbook, run context.
-out=$(run_dag set-limits); rc=$?
-assert_exit "setlimits rc" 0 $rc
-assert_contains "v3 contract in prompt" "$out" "Devin API v3 (primary"
-assert_contains "playbook in prompt" "$out" "# Playbook: set-limits"
-assert_contains "pool in context" "$out" "DAG_MONTHLY_ACU_POOL: 24000"
-assert_contains "jq path in context" "$out" "compute-caps.jq"
-assert_contains "cog key note" "$out" "exported as DEVIN_COG_KEY"
-assert_contains "ws key note" "$out" "exported as DEVIN_SERVICE_KEY"
-assert_contains "local agent user api" "$out" "/v3beta1/enterprise/users/{user_id}/consumption/acu-limits"
-assert_contains "set-limits live verify" "$out" "GET each changed user limit after PATCH"
-assert_contains "set-limits ui instructions" "$out" "Enterprise Settings > Consumption"
-assert_contains "set-limits active default" "$out" "Default eligible set = current roster members whose activity status is active"
-assert_contains "set-limits inactive no reserve" "$out" "Do not reserve ACUs for users who are not current members or are inactive"
-assert_contains "set-limits stale cleanup" "$out" "clear stale explicit overrides for excluded users"
-assert_contains "set-limits write gate token" "$out" "CONFIRM DAG WRITE"
-assert_contains "set-limits scope not write auth" "$out" "Scope confirmation does not authorize any PATCH"
-assert_contains "set-limits deterministic fallback" "$out" "an unmentioned roster member remains included"
-assert_contains "set-limits first-failure stop" "$out" "perform no further PATCH, DELETE, or ledger update"
-assert_contains "set-limits headroom guidance" "$out" "250 ACUs of direct headroom by default"
-
-# 5a. set-limits targeted user mode: cap exactly one uncapped user by Borrowing.
-out=$(run_dag set-limits alice@corp.com); rc=$?
-assert_exit "setlimits target rc" 0 $rc
-assert_contains "setlimits target command" "$out" "requested shell command: dag set-limits alice@corp.com"
-assert_contains "setlimits target email" "$out" "target email: alice@corp.com"
-assert_contains "setlimits target scope" "$out" "scope: cap only this target user"
-assert_contains "setlimits target borrow" "$out" "Borrow from active capped donors"
-assert_contains "setlimits target only target" "$out" "do not cap any other uncapped users"
-assert_contains "setlimits target already capped guard" "$out" "If the target already has an explicit cap, stop"
-assert_contains "setlimits target jq" "$out" "borrow-caps.jq"
-assert_contains "setlimits target headroom default" "$out" '"max_headroom": 250'
-assert_contains "setlimits target write gate" "$out" "After the user sends \`CONFIRM DAG WRITE\`"
-
-out=$(run_dag set-limits not-an-email 2>&1); rc=$?
-assert_exit "setlimits target bad email" 2 $rc
-assert_contains "setlimits target bad email msg" "$out" "dag set-limits: argument must be a user email"
-out=$(run_dag set-limits alice@corp.com extra 2>&1); rc=$?
-assert_exit "setlimits target extra args" 2 $rc
-assert_contains "setlimits target extra args msg" "$out" "dag set-limits: takes at most one target email"
-
-# 5b. set-limits-new prompt assembly: own playbook + borrow_caps.jq path in context.
-out=$(run_dag set-limits-new); rc=$?
-assert_exit "setlimitsnew rc" 0 $rc
-assert_contains "set-limits-new playbook" "$out" "# Playbook: set-limits-new"
-assert_contains "set-limits-new command" "$out" "command: set-limits-new"
-assert_contains "set-limits-new borrow jq" "$out" "borrow-caps.jq"
-assert_contains "set-limits-new borrow wording" "$out" "Borrowing"
-assert_contains "set-limits-new user api" "$out" "/v3beta1/enterprise/users/{user_id}/consumption/acu-limits"
-assert_contains "set-limits-new live verify" "$out" "GET each changed user limit after PATCH"
-assert_contains "set-limits-new zero sum" "$out" "zero-sum"
-assert_contains "set-limits-new active default" "$out" "Default eligible set = current roster members whose activity status is active"
-assert_contains "set-limits-new inactive no reserve" "$out" "Do not seed caps for inactive or former users"
-assert_contains "set-limits-new stale cleanup" "$out" "clear stale explicit overrides for excluded users"
-assert_contains "set-limits-new execution contract" "$out" "## DAG execution contract"
-assert_contains "set-limits-new write gate token" "$out" "CONFIRM DAG WRITE"
-assert_contains "set-limits-new headroom contract" "$out" "250 default, 500 hard max, above 500 never"
-assert_contains "set-limits-new headroom default input" "$out" '"max_headroom": 250'
-assert_contains "set-limits-new partial keywords" "$out" "PARTIAL"
-# Old home-memory donor-policy section must no longer reach the prompt.
-if [[ "$out" == *"donor presentation + safety rule"* ]]; then
-  _fail "stale home-memory donor policy section leaked into prompt"
-else
-  _ok
-fi
-# usage help lists the new mode.
-out=$(run_dag 2>&1)
-assert_contains "usage lists set-limits-new" "$out" "dag set-limits-new"
 
 # 5b2. set-limits-global: org-level set-limits-new; three spellings, no args.
 out=$(run_dag set-limits-global); rc=$?
@@ -237,273 +238,6 @@ assert_contains "usage lists slg" "$out" "dag slg"
 # all-commands surfaces the set-limits-global playbook too.
 out=$(run_dag all-commands)
 assert_contains "all-commands set-limits-global available" "$out" "# Playbook: set-limits-global"
-
-# 5b4. flat-cap: flat per-user Local Agent cap with consumption floor.
-out=$(run_dag flat-cap 250); rc=$?
-assert_exit "flat-cap rc" 0 $rc
-assert_contains "flat-cap playbook" "$out" "# Playbook: flat-cap"
-assert_contains "flat-cap command" "$out" "command: flat-cap"
-assert_contains "flat-cap requested" "$out" "requested shell command: dag flat-cap 250"
-assert_contains "flat-cap amount" "$out" "flat cap: 250 ACUs"
-assert_contains "flat-cap consumption floor" "$out" "never set a cap below consumption"
-assert_contains "flat-cap scope approval" "$out" "do not assume every enterprise member is an engineer"
-assert_contains "flat-cap default selector" "$out" "scope selector: none — every active current-member engineer"
-assert_contains "flat-cap scope resolution guard" "$out" "compare it case-insensitively and exactly against org_id/org name and user_id/email/display name"
-assert_contains "flat-cap write gate" "$out" "amount is planning input only; every write still requires CONFIRM DAG WRITE"
-assert_contains "flat-cap jq path" "$out" "flat-cap.jq"
-assert_contains "flat-cap jq context key" "$out" "flat_cap_jq"
-assert_contains "flat-cap user api" "$out" "/v3beta1/enterprise/users/{user_id}/consumption/acu-limits"
-assert_contains "flat-cap live verify" "$out" "GET each changed user limit after PATCH"
-assert_contains "flat-cap write gate token" "$out" "CONFIRM DAG WRITE"
-assert_contains "flat-cap planning only" "$out" "amount is planning input only"
-assert_contains "flat-cap ui instruction" "$out" "Enterprise Settings > Consumption"
-assert_contains "flat-cap local agent consumption" "$out" "acus_by_product.cascade + acus_by_product.terminal"
-assert_contains "flat-cap donor record update" "$out" "update the donor record per hard rule 13"
-# A quoted organization name, email, and display name each remain one selector.
-out=$(run_dag flat-cap 250 "Hub Core"); rc=$?
-assert_exit "flat-cap org selector rc" 0 $rc
-assert_contains "flat-cap org selector requested" "$out" "requested shell command: dag flat-cap 250 Hub Core"
-assert_contains "flat-cap org selector exact" "$out" "scope selector: Hub Core"
-out=$(run_dag flat-cap 250 alice@corp.com); rc=$?
-assert_exit "flat-cap email selector rc" 0 $rc
-assert_contains "flat-cap email selector exact" "$out" "scope selector: alice@corp.com"
-out=$(run_dag flat-cap 250 "Alice Smith"); rc=$?
-assert_exit "flat-cap display selector rc" 0 $rc
-assert_contains "flat-cap display selector exact" "$out" "scope selector: Alice Smith"
-# Amount normalization + validation.
-out=$(run_dag flat-cap 0250); rc=$?
-assert_exit "flat-cap zero-padded rc" 0 $rc
-assert_contains "flat-cap normalized" "$out" "flat cap: 250 ACUs"
-out=$(run_dag flat-cap 2>&1); rc=$?; assert_exit "flat-cap missing amount" 2 $rc
-assert_contains "flat-cap missing amount msg" "$out" "requires a positive integer ACU amount"
-out=$(run_dag flat-cap xx 2>&1); rc=$?; assert_exit "flat-cap bad amount" 2 $rc
-out=$(run_dag flat-cap -5 2>&1); rc=$?; assert_exit "flat-cap negative" 2 $rc
-out=$(run_dag flat-cap 1.5 2>&1); rc=$?; assert_exit "flat-cap decimal" 2 $rc
-out=$(run_dag flat-cap 0 2>&1); rc=$?; assert_exit "flat-cap zero" 2 $rc
-assert_contains "flat-cap zero msg" "$out" "a zero cap is a block"
-out=$(run_dag flat-cap 1234567890 2>&1); rc=$?; assert_exit "flat-cap 10-digit" 2 $rc
-assert_contains "flat-cap 10-digit msg" "$out" "at most 9 digits"
-out=$(run_dag flat-cap 250 extra third 2>&1); rc=$?; assert_exit "flat-cap extra args" 2 $rc
-assert_contains "flat-cap extra args msg" "$out" "at most one quoted org/user selector"
-out=$(run_dag flat-cap 250 --org 2>&1); rc=$?; assert_exit "flat-cap option selector" 2 $rc
-out=$(run_dag flat-cap 250 "" 2>&1); rc=$?; assert_exit "flat-cap empty selector" 2 $rc
-# usage + all-commands surface it.
-out=$(run_dag 2>&1)
-assert_contains "usage lists flat-cap" "$out" "dag flat-cap <acus> [org_id|org_name|user_id|email|display_name]"
-out=$(run_dag all-commands)
-assert_contains "all-commands flat-cap available" "$out" "# Playbook: flat-cap"
-
-# 5c. new-cycle prompt assembly: own playbook + guard/ledger context; no args allowed.
-out=$(run_dag new-cycle); rc=$?
-assert_exit "newcycle rc" 0 $rc
-assert_contains "new-cycle playbook" "$out" "# Playbook: new-cycle"
-assert_contains "new-cycle command" "$out" "command: new-cycle"
-assert_contains "new-cycle requested" "$out" "requested shell command: dag new-cycle"
-assert_contains "new-cycle scope" "$out" "start-of-cycle full reset"
-assert_contains "new-cycle guard" "$out" "confirm a NEW cycle is actually current"
-assert_contains "new-cycle old-cycle warn" "$out" "warn loudly and require explicit confirmation"
-assert_contains "new-cycle ledger fresh" "$out" "rewrite fresh with the new cycle epochs"
-assert_contains "new-cycle compute jq" "$out" "compute-caps.jq"
-assert_contains "new-cycle stale cleanup" "$out" '{"local_agent":null}'
-assert_contains "new-cycle user api" "$out" "/v3beta1/enterprise/users/{user_id}/consumption/acu-limits"
-assert_contains "new-cycle live verify" "$out" "GET each changed user limit after PATCH"
-assert_contains "new-cycle ui instruction" "$out" "Enterprise Settings > Consumption"
-assert_contains "new-cycle headroom hard rule" "$out" "Direct cap headroom ceiling"
-assert_contains "new-cycle execution contract" "$out" "## DAG execution contract"
-assert_contains "new-cycle write gate token" "$out" "CONFIRM DAG WRITE"
-assert_contains "new-cycle headroom contract" "$out" "250 default, 500 hard max, above 500 never"
-out=$(run_dag new-cycle extra 2>&1); rc=$?
-assert_exit "new-cycle extra args" 2 $rc
-assert_contains "new-cycle extra args msg" "$out" "dag new-cycle: takes no arguments"
-# usage help lists new-cycle.
-out=$(run_dag 2>&1)
-assert_contains "usage lists new-cycle" "$out" "dag new-cycle"
-# all-commands surfaces the new-cycle playbook too.
-out=$(run_dag all-commands)
-assert_contains "all-commands new-cycle available" "$out" "# Playbook: new-cycle"
-
-# 6. boost prompt carries args.
-out=$(run_dag boost alice@corp.com 50)
-assert_contains "boost playbook" "$out" "# Playbook: boost"
-assert_contains "boost email" "$out" "alice@corp.com"
-assert_contains "boost amount" "$out" "requested increment: 50 ACUs"
-assert_contains "boost amount planning only" "$out" "planning input only; it is not write authorization"
-assert_contains "boost plan jq" "$out" "boost-plan.jq"
-assert_contains "boost borrow wording" "$out" "Borrow"
-assert_contains "boost user acu endpoint" "$out" "/v3beta1/enterprise/users/{user_id}/consumption/acu-limits"
-assert_contains "boost live verify" "$out" "GET every changed user limit after PATCH"
-assert_contains "boost headroom clamp default" "$out" '"max_headroom": 250'
-assert_contains "boost headroom hard rule" "$out" "Direct cap headroom ceiling"
-assert_contains "boost donor run rate" "$out" "run_rate"
-assert_contains "boost write gate token" "$out" "CONFIRM DAG WRITE"
-assert_contains "boost never lower thresholds" "$out" "Never lower donor safety thresholds"
-# Donor record (hard rule 13) reaches every boost-family prompt.
-assert_contains "boost donor record section" "$out" "## Donor record (cycle-scoped Borrow memory)"
-assert_contains "boost donor hard rule" "$out" "Record every Borrow; respect DONOR state"
-assert_contains "boost donor record context path" "$out" "donor_record:"
-assert_contains "boost donor sticky baseline" "$out" "baseline_cap"
-assert_contains "boost donor suppression threshold" "$out" "consumed < 0.85 × baseline_cap"
-for donor_cmd in over warning critical; do
-  out=$(run_dag boost $donor_cmd)
-  assert_contains "boost ${donor_cmd} donor suppression step" "$out" "donor-record suppression (hard rule 13)"
-  assert_contains "boost ${donor_cmd} donor record update" "$out" "update the donor record per hard rule 13"
-done
-# new-cycle wipes the donor record fresh.
-out=$(run_dag new-cycle)
-assert_contains "new-cycle donor wipe" "$out" "rewrite the donor record"
-assert_contains "new-cycle donor wipe empty" "$out" '"donors": {}'
-
-# 6a0. boost all: one combined plan for every OVER/CRITICAL/WARNING user.
-out=$(run_dag boost all); rc=$?
-assert_exit "boost all rc" 0 $rc
-assert_contains "boost all playbook" "$out" "# Playbook: boost all"
-assert_contains "boost all command" "$out" "command: boost-all"
-assert_contains "boost all requested" "$out" "requested shell command: dag boost all"
-assert_contains "boost all scope" "$out" "every user needing attention in one combined zero-sum run"
-assert_contains "boost all bands" "$out" "OVER (consumed >= effective Local Agent cap)"
-assert_contains "boost all order" "$out" "most urgent first: over (most-over first), then critical, then warning"
-assert_contains "boost all no target" "$out" "no explicit target — discover all three sets live"
-assert_contains "boost all donor suppression" "$out" "donor-record suppression (hard rule 13)"
-assert_contains "boost all plan jq" "$out" "boost-plan.jq"
-assert_contains "boost all user acu endpoint" "$out" "/v3beta1/enterprise/users/{user_id}/consumption/acu-limits"
-assert_contains "boost all write gate token" "$out" "CONFIRM DAG WRITE"
-assert_contains "boost all donor record path" "$out" "donor_record:"
-# Bare `dag boost` is the same run, labeled as such.
-out=$(run_dag boost); rc=$?
-assert_exit "bare boost rc" 0 $rc
-assert_contains "bare boost playbook" "$out" "# Playbook: boost all"
-assert_contains "bare boost requested" "$out" "requested shell command: dag boost"
-# Alias: dag boost-all.
-out=$(run_dag boost-all); rc=$?
-assert_exit "boost-all alias rc" 0 $rc
-assert_contains "boost-all alias playbook" "$out" "# Playbook: boost all"
-assert_contains "boost-all alias requested" "$out" "requested shell command: dag boost-all"
-# boost all takes no positional args.
-out=$(run_dag boost all alice@corp.com 2>&1); rc=$?; assert_exit "boost all extra arg" 2 $rc
-out=$(run_dag boost-all alice@corp.com 2>&1); rc=$?; assert_exit "boost-all extra arg" 2 $rc
-# usage help lists boost all.
-out=$(run_dag 2>&1)
-assert_contains "usage lists boost all" "$out" "dag boost all"
-# all-commands surfaces the boost-all playbook too.
-out=$(run_dag all-commands)
-assert_contains "all-commands boost-all available" "$out" "# Playbook: boost all"
-
-# 6a1. boost.org: boost all scoped to one organization (recipients + donors).
-out=$(run_dag boost.org "Platform Eng"); rc=$?
-assert_exit "boost.org rc" 0 $rc
-assert_contains "boost.org playbook" "$out" "# Playbook: boost org"
-assert_contains "boost.org command" "$out" "command: boost-org"
-assert_contains "boost.org requested" "$out" "requested shell command: dag boost.org Platform Eng"
-assert_contains "boost.org selector" "$out" "org selector: Platform Eng"
-assert_contains "boost.org scope" "$out" "AND donors are only users billed to this org"
-assert_contains "boost.org resolution" "$out" "no match or ambiguous name = stop and list orgs, never guess"
-assert_contains "boost.org membership rule" "$out" "billing_org_id"
-assert_contains "boost.org no cross-org donors" "$out" "Never add a donor from another org"
-assert_contains "boost.org donor suppression" "$out" "donor-record suppression (hard rule 13)"
-assert_contains "boost.org plan jq" "$out" "boost-plan.jq"
-assert_contains "boost.org headroom default" "$out" '"max_headroom": 250'
-assert_contains "boost.org write gate token" "$out" "CONFIRM DAG WRITE"
-assert_contains "boost.org org rebalance" "$out" "org_rebalance_jq"
-# Multi-word names without quotes join; org_id works too.
-out=$(run_dag boost.org Platform Eng)
-assert_contains "boost.org unquoted words" "$out" "org selector: Platform Eng"
-out=$(run_dag boost.org org_abc123)
-assert_contains "boost.org org_id" "$out" "org selector: org_abc123"
-# Aliases: dag boost org <org>, dag boost-org <org>.
-out=$(run_dag boost org "Platform Eng"); rc=$?
-assert_exit "boost org alias rc" 0 $rc
-assert_contains "boost org alias playbook" "$out" "# Playbook: boost org"
-assert_contains "boost org alias requested" "$out" "requested shell command: dag boost org Platform Eng"
-out=$(run_dag boost-org "Platform Eng"); rc=$?
-assert_exit "boost-org alias rc" 0 $rc
-assert_contains "boost-org alias requested" "$out" "requested shell command: dag boost-org Platform Eng"
-# Org is required; email or flag is rejected.
-out=$(run_dag boost.org 2>&1); rc=$?; assert_exit "boost.org missing org" 2 $rc
-assert_contains "boost.org missing org msg" "$out" "requires an organization"
-out=$(run_dag boost.org "   " 2>&1); rc=$?; assert_exit "boost.org blank org" 2 $rc
-out=$(run_dag boost org 2>&1); rc=$?; assert_exit "boost org missing org" 2 $rc
-out=$(run_dag boost.org alice@corp.com 2>&1); rc=$?; assert_exit "boost.org email rejected" 2 $rc
-out=$(run_dag boost.org --json 2>&1); rc=$?; assert_exit "boost.org flag rejected" 2 $rc
-# usage + all-commands surface it.
-out=$(run_dag 2>&1)
-assert_contains "usage lists boost.org" "$out" "dag boost.org <org_id|org_name>"
-out=$(run_dag all-commands)
-assert_contains "all-commands boost-org available" "$out" "# Playbook: boost org"
-
-# 6a. boost over: no email required, discovers the over set at run time.
-out=$(run_dag boost over); rc=$?
-assert_exit "boost over rc" 0 $rc
-assert_contains "boost over playbook" "$out" "# Playbook: boost over"
-assert_contains "boost over command" "$out" "command: over"
-assert_contains "boost over scope" "$out" "scope: all users currently over budget"
-assert_contains "boost over no target" "$out" "no explicit target — discover the over set live"
-assert_contains "boost over plan jq" "$out" "boost-plan.jq"
-assert_contains "boost over user acu endpoint" "$out" "/v3beta1/enterprise/users/{user_id}/consumption/acu-limits"
-# Alias: dag over (without the boost prefix).
-out=$(run_dag over); rc=$?
-assert_exit "over alias rc" 0 $rc
-assert_contains "over alias playbook" "$out" "# Playbook: boost over"
-# boost over takes no positional args.
-out=$(run_dag boost over alice@corp.com 2>&1); rc=$?; assert_exit "boost over extra arg" 2 $rc
-# usage help lists boost over.
-out=$(run_dag 2>&1)
-assert_contains "usage lists boost over" "$out" "dag boost over"
-# all-commands surfaces the over playbook too.
-out=$(run_dag all-commands)
-assert_contains "all-commands over available" "$out" "# Playbook: boost over"
-
-# 6a2. boost warning: no email required, discovers the warning set at run time.
-out=$(run_dag boost warning); rc=$?
-assert_exit "boost warning rc" 0 $rc
-assert_contains "boost warning playbook" "$out" "# Playbook: boost warning"
-assert_contains "boost warning command" "$out" "command: warning"
-assert_contains "boost warning scope" "$out" "scope: all users currently approaching budget"
-assert_contains "boost warning band" "$out" "0.85 <= consumed / effective Local Agent cap < 1"
-assert_contains "boost warning no target" "$out" "no explicit target — discover the warning set live"
-assert_contains "boost warning plan jq" "$out" "boost-plan.jq"
-assert_contains "boost warning user acu endpoint" "$out" "/v3beta1/enterprise/users/{user_id}/consumption/acu-limits"
-assert_contains "boost warning over handoff" "$out" "dag boost over"
-assert_contains "boost warning write gate token" "$out" "CONFIRM DAG WRITE"
-# Alias: dag warning (without the boost prefix).
-out=$(run_dag warning); rc=$?
-assert_exit "warning alias rc" 0 $rc
-assert_contains "warning alias playbook" "$out" "# Playbook: boost warning"
-# boost warning takes no positional args.
-out=$(run_dag boost warning alice@corp.com 2>&1); rc=$?; assert_exit "boost warning extra arg" 2 $rc
-out=$(run_dag warning alice@corp.com 2>&1); rc=$?; assert_exit "warning alias extra arg" 2 $rc
-# usage help lists boost warning.
-out=$(run_dag 2>&1)
-assert_contains "usage lists boost warning" "$out" "dag boost warning"
-# all-commands surfaces the warning playbook too.
-out=$(run_dag all-commands)
-assert_contains "all-commands warning available" "$out" "# Playbook: boost warning"
-
-# 6a3. boost critical: no email required, discovers the critical set at run time.
-out=$(run_dag boost critical); rc=$?
-assert_exit "boost critical rc" 0 $rc
-assert_contains "boost critical playbook" "$out" "# Playbook: boost critical"
-assert_contains "boost critical command" "$out" "command: critical"
-assert_contains "boost critical scope" "$out" "scope: only users currently in the red zone"
-assert_contains "boost critical band" "$out" "0.95 <= consumed / effective Local Agent cap < 1"
-assert_contains "boost critical no target" "$out" "no explicit target — discover the critical set live"
-assert_contains "boost critical plan jq" "$out" "boost-plan.jq"
-assert_contains "boost critical user acu endpoint" "$out" "/v3beta1/enterprise/users/{user_id}/consumption/acu-limits"
-assert_contains "boost critical over handoff" "$out" "dag boost over"
-assert_contains "boost critical warning handoff" "$out" "dag boost warning"
-assert_contains "boost critical write gate token" "$out" "CONFIRM DAG WRITE"
-# Alias: dag critical (without the boost prefix).
-out=$(run_dag critical); rc=$?
-assert_exit "critical alias rc" 0 $rc
-assert_contains "critical alias playbook" "$out" "# Playbook: boost critical"
-# boost critical takes no positional args.
-out=$(run_dag boost critical alice@corp.com 2>&1); rc=$?; assert_exit "boost critical extra arg" 2 $rc
-out=$(run_dag critical alice@corp.com 2>&1); rc=$?; assert_exit "critical alias extra arg" 2 $rc
-# usage help lists boost critical.
-out=$(run_dag 2>&1)
-assert_contains "usage lists boost critical" "$out" "dag boost critical"
-# all-commands surfaces the critical playbook too.
-out=$(run_dag all-commands)
-assert_contains "all-commands critical available" "$out" "# Playbook: boost critical"
 
 # 6b. user command dispatch + validation.
 out=$(run_dag user 2>&1); rc=$?; assert_exit "user noargs" 2 $rc
@@ -582,11 +316,18 @@ assert_exit "all commands rc" 0 $rc
 assert_contains "all commands playbook" "$out" "# Playbook: all-commands"
 assert_contains "all commands docs index" "$out" "https://docs.devin.ai/llms.txt"
 assert_contains "all commands acu docs" "$out" "https://docs.devin.ai/admin/billing/acu-limits"
+assert_contains "all commands budget docs" "$out" "https://docs.devin.ai/admin/billing/budgets"
 assert_contains "all commands usage config docs" "$out" "https://docs.devin.ai/desktop/accounts/api-reference/usage-config#overview"
 assert_contains "all commands task" "$out" "generic task: design a weekly session spend audit"
 assert_contains "all commands spin up" "$out" "spin it up"
-assert_contains "all commands set-limits available" "$out" "# Playbook: set-limits"
-assert_contains "all commands boost available" "$out" "# Playbook: boost"
+assert_contains "all commands scoped user policy" "$out" "# Playbook: budget-user"
+assert_contains "all commands budget route" "$out" "dag budgets"
+assert_contains "all commands usage id lookup" "$out" "dag usage --user-email <email> --json"
+if [[ "$out" == *"compute_caps_jq:"* || "$out" == *"boost_plan_jq:"* || "$out" == *"donor_record:"* ]]; then
+  _fail "retired user allocation planner context leaked into all-commands"
+else
+  _ok
+fi
 
 out=$(run_dag all-commands); rc=$?
 assert_exit "all-commands alias rc" 0 $rc
@@ -695,9 +436,9 @@ for pin in cxl cxll cxlm cxlh cxlu cxs cxsl cxsm cxsh cxsu cxa cxal cxam cxah cx
   out=$(run_dag_launcher "--${pin}" status); rc=$?
   assert_exit "codex pin ${pin} rc" 0 $rc
   assert_eq "codex pin ${pin} launcher" "$pin" "$out"
-  out=$(PATH="${tmpdir}/bin:$PATH" DAG_PRINT_PROMPT=1 DEVIN_COG_KEY=k DEVIN_SERVICE_KEY=ws zsh "$dag" "--${pin}" boost.org "Platform Eng"); rc=$?
-  assert_exit "codex pin ${pin} prompt rc" 0 $rc
-  assert_contains "codex pin ${pin} prompt playbook" "$out" "# Playbook: boost org"
+  out=$(PATH="${tmpdir}/bin:$PATH" DAG_PRINT_PROMPT=1 DEVIN_COG_KEY=k DEVIN_SERVICE_KEY=ws zsh "$dag" "--${pin}" boost.org "Platform Eng" 2>&1); rc=$?
+  assert_exit "codex pin ${pin} retired route rc" 2 $rc
+  assert_contains "codex pin ${pin} migration diagnostic" "$out" "legacy account-wide user allocation is retired"
   if [[ "$out" == *"--${pin}"* ]]; then _fail "--${pin} leaked into prompt"; else _ok; fi
 done
 out=$(run_dag_launcher --cxm status)
@@ -725,9 +466,9 @@ assert_exit "profile rejected as canonical agent rc" 2 $rc
 assert_contains "profile rejected as canonical agent message" "$out" "claude, codex, devin"
 
 # 15. Agent flag does not leak into the prompt or break command dispatch.
-out=$(PATH="${tmpdir}/bin:$PATH" DAG_PRINT_PROMPT=1 DEVIN_COG_KEY=k DEVIN_SERVICE_KEY=ws zsh "$dag" --agent codex set-limits); rc=$?
+out=$(PATH="${tmpdir}/bin:$PATH" DAG_PRINT_PROMPT=1 DEVIN_COG_KEY=k DEVIN_SERVICE_KEY=ws zsh "$dag" --agent codex budget-user budget-1 'auth0|alice'); rc=$?
 assert_exit "agent prompt rc" 0 $rc
-assert_contains "agent prompt playbook" "$out" "# Playbook: set-limits"
+assert_contains "agent prompt playbook" "$out" "# Playbook: budget-user"
 if [[ "$out" == *--agent* ]]; then _fail "--agent leaked into prompt"; else _ok; fi
 for profile in co cf deo def des del det defu; do
   out=$(PATH="${tmpdir}/bin:$PATH" DAG_PRINT_PROMPT=1 DEVIN_COG_KEY=k DEVIN_SERVICE_KEY=ws zsh "$dag" "--${profile}" status); rc=$?
@@ -826,22 +567,15 @@ dag() { print -r -- "${(j:|:)@}" }
 out=$(dag.align.co alice@corp.com)
 assert_eq "dag.align.co beats stale alias" "--co|align|alice@corp.com" "$out"
 
-# Org ceiling: every boost-family prompt carries the zero-sum org rebalance
-# planner + ceiling, and no playbook offers growing an org cap to Σ member caps.
-for c in "boost a@x.com" "boost all" "boost over" "boost warning" "boost critical" "set-limits" "set-limits-new" "flat-cap 250" "slg"; do
+# Org-only planners retain their org planner context and legacy gate ceiling.
+for c in "set-limits-global" "slg" "org-cap Platform Eng +300"; do
   out=$(run_dag ${=c} 2>/dev/null)
-  assert_contains "org_rebalance_jq in ${c}" "$out" "org_rebalance_jq: "
   assert_contains "org ceiling in ${c}" "$out" "org ceiling: Σ every org's local + cloud caps <= 24000"
   assert_contains "rule 16 ceiling in ${c}" "$out" "16. **Legacy org-gate ceiling + cloud default-zero.**"
-  if [[ "$out" == *"raising the org cap to \`Σ member caps\`"* || "$out" == *"reconcile the parent"* ]]; then
-    _fail "${c}: prompt still offers org growth / parent reconcile"
-  else _ok; fi
 done
-for c in "boost a@x.com" "boost all" "boost over" "boost warning" "boost critical" "set-limits" "set-limits-new" "flat-cap 250"; do
-  out=$(run_dag ${=c} 2>/dev/null)
-  assert_contains "org rebalance step in ${c}" "$out" "**Org-gate zero-sum rebalance (hard rule 15).**"
-  assert_contains "same-preview org table in ${c}" "$out" "zero-sum org-move table"
-done
+out=$(run_dag org-cap "Platform Eng" 2>/dev/null)
+assert_contains "org-cap planner retained" "$out" "org_rebalance_jq: "
+if [[ "$out" == *"v3beta1/enterprise/users/"* || "$out" == *"donor_record:"* ]]; then _fail "org-cap user planner context leaked"; else _ok; fi
 out=$(run_dag slg 2>/dev/null)
 assert_contains "slg every org incl Vontier" "$out" "every org is in scope, Vontier included"
 

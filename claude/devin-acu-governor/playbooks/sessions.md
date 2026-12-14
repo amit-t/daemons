@@ -222,7 +222,7 @@ window coverage gap caused by fetch errors.
 ## Recommended actions
 
 Numbered, specific, each naming the `dag` command or admin action that follows —
-for example `dag boost <email>` for a user hitting their cap, `dag user <email>`
+for example `dag budgets` then `dag budget-user <budget_id> <user_id>` for a scoped policy review, or `dag user <email>`
 for a deep dive, `dag status` for cycle context.
 
 ## Coverage and caveats

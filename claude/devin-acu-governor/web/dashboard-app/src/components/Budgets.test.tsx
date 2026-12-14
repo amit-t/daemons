@@ -230,4 +230,21 @@ describe('budget dashboard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Edit tier Conditional' }))
     expect(document.querySelector('.tier-preview')?.textContent).toContain('Policy: conditional · policy unchanged')
   })
+
+  test('shows user policy controls only for an active budget detail', async () => {
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      if (String(input).startsWith('/__dag_budget_detail')) return Promise.resolve(new Response(JSON.stringify({
+        tiers: [], requests: [], availability: { tiers: true, requests: true },
+      })))
+      return Promise.resolve(new Response(JSON.stringify({ items: [parent, child, sibling] }), { status: 200 }))
+    }))
+    renderBudgets('child')
+    expect(await screen.findByRole('heading', { name: 'User-specific limits' })).toBeInTheDocument()
+
+    cleanup()
+    const archived = { ...child, status: 'archived' }
+    render(<Budgets budgets={[parent, archived, sibling]} orgs={orgs} selectedId="child" onBudgets={vi.fn()} refreshNow={vi.fn()} />)
+    expect(await screen.findByText('Child')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'User-specific limits' })).not.toBeInTheDocument()
+  })
 })

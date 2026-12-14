@@ -1098,6 +1098,45 @@ button.primary {
   padding: 6px 8px;
 }
 
+.management-form select,
+.user-policy-lookup input {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--text);
+  font: inherit;
+  padding: 6px 8px;
+}
+
+.user-policy-lookup {
+  align-items: end;
+  display: flex;
+  gap: 9px;
+}
+
+.user-policy-lookup label,
+.user-policy-editor label {
+  display: grid;
+  gap: 4px;
+}
+
+.user-policy-lookup label {
+  flex: 1;
+}
+
+.user-policy-readout h3 {
+  font-size: 13px;
+  margin: 0;
+}
+
+.user-policy-preview {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  display: grid;
+  gap: 4px;
+  padding: 9px;
+}
+
 .tier-preview {
   color: var(--text-dim);
   font-size: 11px;

@@ -1,7 +1,7 @@
 #!/usr/bin/env zsh
 # dag dashboard — local ACU burn-rate + forecast dashboard with budget controls.
 # Fetches Devin v3 consumption (cycles, enterprise daily, orgs, per-org daily,
-# users, per-user daily, per-user Local Agent limits, Devin Cloud sessions,
+# users, per-user daily, Devin Cloud sessions,
 # cached previous-cycle usage for the Last Month page) and
 # optionally Windsurf per-user model/IDE analytics, computes burn-rate +
 # forecast via lib/dashboard.jq into data.json, then serves the React app in
@@ -657,31 +657,8 @@ _dag_dashboard_write_data() {
     _dag_dash_emit "$out_dir" 14 "organizations" "" "$prev_gen"
     _dag_dash_fetch_members "$base" "$hdr" "${work}/members-users.json" || return 1
     _dag_dash_emit "$out_dir" 18 "members" "" "$prev_gen"
-    # Default per-user ACU cap. A persistent transient failure here must not nuke
-    # the whole dashboard: fall back to "no default" (uncapped) and warn loudly.
-    local default_limit_json
-    if ! default_limit_json=$(_dag_dash_fetch "${base}/v3beta1/enterprise/users/consumption/acu-limits" "$hdr"); then
-      _dag_dash_last_transient || return 1
-      print -ru2 -- "dag dashboard: default ACU-limit endpoint unavailable after retries; users without an explicit cap will show uncapped"
-      default_limit_json='{}'
-    fi
-    print -r -- "$default_limit_json" > "${work}/user-default-limit.json" || return 1
-    _dag_dash_emit "$out_dir" 22 "default caps" "" "$prev_gen"
-
-    # Donor record: cycle-scoped Borrow memory written by dag boost/set-limits
-    # runs (see playbooks/_common.md). Live only when its cycle_start equals the
-    # current cycle's start epoch — a record from a previous billing cycle is
-    # dead data and is ignored, which is what wipes DONOR-state suppression at
-    # every cycle roll. Missing/invalid/stale all degrade to "no record".
-    local donor_src="${DAG_STATE_DIR:-}/donors.json"
-    if [[ -n "${DAG_STATE_DIR:-}" && -f "$donor_src" ]] \
-      && jq -e --argjson after "$after" '.cycle_start == $after' "$donor_src" >/dev/null 2>&1 \
-      && jq -c '{available: true, cycle_start: .cycle_start, donors: (.donors // {})}' \
-           "$donor_src" > "${work}/donor-record.json" 2>/dev/null; then
-      :
-    else
-      print -r -- '{"available": false, "donors": {}}' > "${work}/donor-record.json" || return 1
-    fi
+    print -r -- '{"scope":"budget"}' > "${work}/user-default-limit.json" || return 1
+    print -r -- '{"available":false,"donors":{}}' > "${work}/donor-record.json" || return 1
 
     # Devin Cloud sessions: enrichment for the per-user detail view. Any
     # failure (including a missing ViewOrgSessions permission) degrades to
@@ -706,7 +683,7 @@ _dag_dashboard_write_data() {
 
     : > "${work}/org-dailies.json"
     : > "${work}/org-limits.json"
-    local oid od ol n_orgs i_org=0
+    local oid od ol n_orgs i_org=0 legacy_unavailable
     n_orgs=$(jq '[.items[]?.org_id] | length' "${work}/organizations.json")
     for oid in $(jq -r '.items[]?.org_id' "${work}/organizations.json"); do
       od=$(_dag_dash_fetch "${base}/v3/enterprise/consumption/daily/organizations/${oid}?time_after=${after}&time_before=${before}" "$hdr") || return 1
@@ -718,20 +695,27 @@ _dag_dashboard_write_data() {
       # consumption by the cloud cap and shows a false OVER. A persistent
       # transient failure degrades to "no settings" (jq falls back to the v3
       # cloud cap; Local Agent shows uncapped) instead of nuking the dashboard.
+      legacy_unavailable=false
       if ! ol=$(_dag_dash_fetch "${base}/v3beta1/enterprise/organizations/${oid}/consumption/acu-limits" "$hdr"); then
-        _dag_dash_last_transient || return 1
-        print -ru2 -- "dag dashboard: org ${oid} ACU-limit endpoint unavailable after retries; falling back to v3 cloud cap only"
-        ol='{}'
+        if [[ "$(<"${DAG_FETCH_CODE_FILE}")" == 409 ]]; then
+          legacy_unavailable=true
+          ol='{}'
+        else
+          _dag_dash_last_transient || return 1
+          print -ru2 -- "dag dashboard: org ${oid} ACU-limit endpoint unavailable after retries; falling back to v3 cloud cap only"
+          ol='{}'
+        fi
       fi
-      jq -n --arg org_id "$oid" --argjson limits "$ol" \
-        '{org_id: $org_id, limits: $limits}' >> "${work}/org-limits.json" || return 1
+      jq -n --arg org_id "$oid" --argjson limits "$ol" --argjson unavailable "$legacy_unavailable" \
+        '{org_id: $org_id, limits: ($limits + (if $unavailable then {legacy_unavailable: true} else {} end))}' \
+        >> "${work}/org-limits.json" || return 1
       (( i_org++ ))
       (( n_orgs > 0 )) && _dag_dash_emit "$out_dir" $(( 30 + i_org * 8 / n_orgs )) "org dailies" "${i_org}/${n_orgs}" "$prev_gen"
     done
 
     : > "${work}/user-dailies.json"
     : > "${work}/user-limits.json"
-    local uid uid_q ud ul n_users i_user=0
+    local uid uid_q ud n_users i_user=0
     n_users=$(jq '[.items[]?.user_id] | length' "${work}/members-users.json")
     while IFS= read -r uid; do
       [[ -z "$uid" ]] && continue
@@ -739,17 +723,6 @@ _dag_dashboard_write_data() {
       ud=$(_dag_dash_fetch "${base}/v3/enterprise/consumption/daily/users/${uid_q}?time_after=${after}&time_before=${before}" "$hdr") || return 1
       jq -n --arg user_id "$uid" --argjson daily "$ud" \
         '{user_id: $user_id, daily: $daily}' >> "${work}/user-dailies.json" || return 1
-      # Per-user explicit cap. Called once per user, so it is the endpoint most
-      # likely to hit a transient 504 at scale. A persistent transient failure
-      # degrades to "no explicit cap" (user falls back to the default) instead of
-      # aborting the entire dashboard for everyone else.
-      if ! ul=$(_dag_dash_fetch "${base}/v3beta1/enterprise/users/${uid_q}/consumption/acu-limits" "$hdr"); then
-        _dag_dash_last_transient || return 1
-        print -ru2 -- "dag dashboard: user ${uid} ACU-limit endpoint unavailable after retries; using default cap"
-        ul='{}'
-      fi
-      jq -n --arg user_id "$uid" --argjson limits "$ul" \
-        '{user_id: $user_id, limits: $limits}' >> "${work}/user-limits.json" || return 1
       (( i_user++ ))
       (( n_users > 0 )) && _dag_dash_emit "$out_dir" $(( 40 + i_user * 52 / n_users )) "user dailies" "${i_user}/${n_users}" "$prev_gen"
     done < <(jq -r '.items[]?.user_id' "${work}/members-users.json")

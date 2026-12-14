@@ -30,6 +30,7 @@ interface Props {
   cloudSessions: CloudSessionsInfo | undefined
   modelAnalytics: ModelAnalyticsInfo
   outputAnalytics?: OutputAnalyticsInfo
+  budgetUserLimits?: boolean
   onBack: () => void
   onSelectUser: (u: UserRow) => void
 }
@@ -47,6 +48,15 @@ function localMessages(u: UserRow): number {
 
 // One enforcement gate as a card: consumed / cap, meter, projection.
 function GateCard({ label, meter }: { label: string; meter: OrgMeter }) {
+  if (meter.status === 'unavailable') {
+    return (
+      <div className="card">
+        <div className="card-label">{label}</div>
+        <div className="card-value dim">unavailable</div>
+        <div className="card-sub">legacy org limit is unavailable</div>
+      </div>
+    )
+  }
   if (meter.status === 'cloud_off') {
     return (
       <div className="card">
@@ -179,12 +189,12 @@ function makeMemberColumns(onSelect: (u: UserRow) => void): Column<UserRow>[] {
       sortValue: (u) => u.pct_limit,
       render: (u) => (
         <>
-          <Meter pct={u.pct_limit} status={u.status} />
+          <Meter pct={u.pct_limit} status={u.status ?? 'uncapped'} />
           {fmtPct(u.pct_limit)}
         </>
       ),
     },
-    { key: 'status', label: 'Status', sortValue: (u) => u.status, render: (u) => <StatusBadge status={u.status} /> },
+    { key: 'status', label: 'Status', sortValue: (u) => u.status, render: (u) => (u.status ? <StatusBadge status={u.status} /> : '—') },
     {
       key: 'details',
       label: 'Details',
@@ -264,7 +274,7 @@ function makeSessionColumns(byUserId: Map<string, UserRow>): Column<CloudSession
 // Full-page org drill-down: the org's enforcement gates, daily burn, product
 // split, its members' usage, and every Devin Cloud session it ran this cycle.
 // Same console UX as the per-user drawer, promoted to a page (hash-routed).
-export function OrgDetail({ org, users, cycle, cloudSessions, modelAnalytics, outputAnalytics, onBack, onSelectUser }: Props) {
+export function OrgDetail({ org, users, cycle, cloudSessions, modelAnalytics, outputAnalytics, budgetUserLimits = false, onBack, onSelectUser }: Props) {
   const [query, setQuery] = useState('')
 
   const members = useMemo(() => users.filter((u) => u.billing_org_id === org.org_id), [users, org.org_id])
@@ -318,7 +328,10 @@ export function OrgDetail({ org, users, cycle, cloudSessions, modelAnalytics, ou
     )
   }, [orgSessions, query, byUserId])
 
-  const memberColumns = useMemo(() => makeMemberColumns(onSelectUser), [onSelectUser])
+  const memberColumns = useMemo(() => {
+    const columns = makeMemberColumns(onSelectUser)
+    return budgetUserLimits ? columns.filter((column) => !['pct', 'status'].includes(column.key)) : columns
+  }, [onSelectUser, budgetUserLimits])
   const sessionColumns = useMemo(() => makeSessionColumns(byUserId), [byUserId])
 
   const products = (['devin', 'cascade', 'terminal', 'review'] as const)
@@ -468,9 +481,15 @@ export function OrgDetail({ org, users, cycle, cloudSessions, modelAnalytics, ou
       </section>
 
       <section className="panel">
-        <h2 className="panel-title">Members</h2>
+        <h2 className="panel-title">
+          {budgetUserLimits ? 'Members · org affiliation, not budget scope' : 'Members'}
+        </h2>
         {members.length === 0 ? (
-          <div className="detail-empty">no member carries billing_org_id {org.org_id}</div>
+          <div className="detail-empty">
+            {budgetUserLimits
+              ? 'No members with an unambiguous affiliation in this snapshot.'
+              : `No member carries billing_org_id ${org.org_id}.`}
+          </div>
         ) : (
           <>
             <SortableTable
@@ -480,9 +499,11 @@ export function OrgDetail({ org, users, cycle, cloudSessions, modelAnalytics, ou
               initialSort={{ key: 'consumed', dir: 'desc' }}
             />
             <div className="row-count">
-              {members.length} member{members.length === 1 ? '' : 's'} carry billing_org_id {org.org_id} · consumed{' '}
-              {fmt(members.reduce((s, u) => s + u.consumed, 0))} ACUs · users without billing_org_id never appear here ·
-              use Details to open the per-user drawer
+              {members.length} member{members.length === 1 ? '' : 's'}{' '}
+              {budgetUserLimits ? 'have an unambiguous org affiliation' : `carry billing_org_id ${org.org_id}`} ·
+              {' consumed '}
+              {fmt(members.reduce((s, u) => s + u.consumed, 0))} ACUs
+              {!budgetUserLimits ? ' · users without billing_org_id never appear here' : ''} · use Details to open the per-user drawer
             </div>
           </>
         )}

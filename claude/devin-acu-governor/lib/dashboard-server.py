@@ -74,6 +74,13 @@ def _safe_limit(value: Any) -> bool:
     return value is None or _nonnegative_integer(value)
 
 
+def _user_policy_path(budget_id: str, user_id: str) -> str:
+    return (
+        f"/v3/enterprise/usage-policies/budgets/{urllib.parse.quote(budget_id, safe='')}"
+        f"/users/{urllib.parse.quote(user_id, safe='')}"
+    )
+
+
 class DashboardHandler(http.server.SimpleHTTPRequestHandler):
     server_version = "DAGDashboard/1"
 
@@ -221,6 +228,22 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
             raise UpstreamError("budget is missing or not active", 409)
         return budget
 
+    def _user_policy(self, path: str, user_id: str) -> dict[str, Any]:
+        status, policy = self._upstream("GET", path)
+        limit_fields = (
+            "cycle_acu_limit_override",
+            "temporary_cycle_acu_limit",
+            "effective_cycle_acu_limit",
+        )
+        if (
+            status != 200
+            or not isinstance(policy, dict)
+            or policy.get("user_id") != user_id
+            or any(field not in policy or not _safe_limit(policy[field]) for field in limit_fields)
+        ):
+            raise UpstreamError("Devin returned an invalid budget user policy")
+        return policy
+
     def _allocation_state(self, budgets: list[dict[str, Any]], budget_id: str) -> tuple[int | None, int | None, int | None]:
         target = self._budget(budgets, budget_id)
         parent_id = target.get("parent_budget_id") or budget_id
@@ -296,6 +319,24 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
                     result[f"{key}_error"] = str(exc)
             self._send_json(200, result)
             return
+        if split.path == "/__dag_budget_user":
+            query = urllib.parse.parse_qs(split.query)
+            budget_id = query.get("budget_id", [""])[0]
+            user_id = query.get("user_id", [""])[0]
+            if (
+                not _valid_budget_id(budget_id)
+                or budget_id in (".", "..")
+                or not _valid_budget_id(user_id)
+                or user_id in (".", "..")
+            ):
+                self._error(400, "budget_id and user_id are required")
+                return
+            try:
+                self._budget(self._budgets(), budget_id)
+                self._send_json(200, self._user_policy(_user_policy_path(budget_id, user_id), user_id))
+            except UpstreamError as exc:
+                self._error(exc.status, str(exc))
+            return
         if split.path == ENDPOINT:
             self._error(405, "method not allowed")
             return
@@ -329,6 +370,8 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
             payload = self._read_body()
             if path == "/__dag_budget_update":
                 self._budget_update(payload)
+            elif path == "/__dag_budget_user_update":
+                self._budget_user_update(payload)
             elif path == "/__dag_tier_create":
                 self._tier_create(payload)
             elif path == "/__dag_tier_update":
@@ -339,6 +382,99 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
                 self._error(404, "not found")
         except UpstreamError as exc:
             self._error(exc.status, str(exc))
+
+    def _budget_user_update(self, payload: Any) -> None:
+        expected_fields = {
+            "budget_id",
+            "user_id",
+            "kind",
+            "cycle_acu_limit",
+            "expected_permanent",
+            "expected_temporary",
+            "expected_effective",
+            "confirm",
+        }
+        if not isinstance(payload, dict) or set(payload) != expected_fields:
+            raise UpstreamError("request schema is exact and contains no unexpected fields", 400)
+        budget_id = payload["budget_id"]
+        user_id = payload["user_id"]
+        kind = payload["kind"]
+        value = payload["cycle_acu_limit"]
+        if (
+            payload["confirm"] != "UPDATE USER LIMIT"
+            or not _valid_budget_id(budget_id)
+            or budget_id in (".", "..")
+            or not _valid_budget_id(user_id)
+            or user_id in (".", "..")
+        ):
+            raise UpstreamError("confirm, budget_id, or user_id is invalid", 400)
+        if kind not in ("permanent", "temporary", "clear"):
+            raise UpstreamError("kind is invalid", 400)
+        if kind == "clear":
+            if value is not None:
+                raise UpstreamError("clear requires a null cycle_acu_limit", 400)
+        elif not _nonnegative_integer(value):
+            raise UpstreamError("cycle_acu_limit must be a nonnegative safe integer", 400)
+        for field in ("expected_permanent", "expected_temporary", "expected_effective"):
+            if not _safe_limit(payload[field]):
+                raise UpstreamError(f"{field} must be null or a nonnegative safe integer", 400)
+
+        self._budget(self._budgets(), budget_id)
+        path = _user_policy_path(budget_id, user_id)
+        live = self._user_policy(path, user_id)
+        expected = (
+            payload["expected_permanent"],
+            payload["expected_temporary"],
+            payload["expected_effective"],
+        )
+        current = (
+            live["cycle_acu_limit_override"],
+            live["temporary_cycle_acu_limit"],
+            live["effective_cycle_acu_limit"],
+        )
+        if current != expected:
+            raise UpstreamError("budget user policy changed since it was loaded", 409)
+
+        if kind == "permanent":
+            configured = (value, None)
+            patch = {"cycle_acu_limit": value, "kind": "permanent"}
+        elif kind == "temporary":
+            configured = (payload["expected_permanent"], value)
+            patch = {"cycle_acu_limit": value, "kind": "temporary"}
+        else:
+            configured = (None, None)
+            patch = {"cycle_acu_limit": None}
+        if configured == current[:2]:
+            self._send_json(200, {"ok": True, "policy": live})
+            return
+
+        status, _updated = self._upstream("PATCH", path, patch)
+        if status != 204:
+            raise UpstreamError(f"unexpected budget user PATCH status {status}", 502)
+        try:
+            verified = self._user_policy(path, user_id)
+        except UpstreamError:
+            self._queue_refresh_best_effort()
+            self._send_json(502, {
+                "ok": False,
+                "error": "user limit update succeeded but live verification failed",
+                "partial_success": True,
+            })
+            return
+        if (
+            verified["cycle_acu_limit_override"] != configured[0]
+            or verified["temporary_cycle_acu_limit"] != configured[1]
+            or (value is not None and verified["effective_cycle_acu_limit"] != value)
+        ):
+            self._queue_refresh_best_effort()
+            self._send_json(502, {
+                "ok": False,
+                "error": "user limit update succeeded but live verification failed",
+                "partial_success": True,
+            })
+            return
+        self._queue_refresh_best_effort()
+        self._send_json(200, {"ok": True, "policy": verified})
 
     def _budget_update(self, payload: Any) -> None:
         if not isinstance(payload, dict) or set(payload) != set(BUDGET_FIELDS):

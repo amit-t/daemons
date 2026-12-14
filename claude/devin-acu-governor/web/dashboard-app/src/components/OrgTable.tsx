@@ -4,11 +4,12 @@ import { fmt, fmtPct } from '../format'
 import { SortableTable, type Column } from './SortableTable'
 import { Meter, StatusBadge } from './StatusBadge'
 
-const STATUSES: OrgStatus[] = ['ok', 'warning', 'critical', 'forecast_over', 'over', 'blocked', 'uncapped']
+const STATUSES: OrgStatus[] = ['ok', 'warning', 'critical', 'forecast_over', 'over', 'blocked', 'uncapped', 'unavailable']
 
 // One enforcement gate rendered as "consumed / cap" plus a meter. The two
 // gates (Local Agent, Devin Cloud) are independent — never one shared cap.
 function GateCell({ meter }: { meter: OrgMeter }) {
+  if (meter.status === 'unavailable') return <span className="dim">legacy unavailable</span>
   if (meter.status === 'cloud_off') {
     return (
       <span className="gate-figures dim" title="cloud gate zeroed by policy — raise with dag set limit global cloud">

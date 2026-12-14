@@ -42,17 +42,6 @@ Usage:
                               low/medium/high/ultra reasoning, e.g. --cxsh, --cxau;
                               --cxm opens the interactive CXM model picker first.
                               Selectors go before the command.
-  dag set-limits              Prorate remaining ACUs and PATCH per-user Local Agent limits
-  dag set-limits <email>      Cap only one uncapped active user, funded zero-sum by Borrowing
-                              headroom from active capped users
-  dag set-limits-new          Cap only users who have NO explicit cap yet, funded zero-sum
-                              by Borrowing headroom from the lowest-consuming capped users
-  dag flat-cap <acus> [org_id|org_name|user_id|email|display_name]
-                              Flat per-user Local Agent cap; optional selector scopes users
-                              to one billing org or one active current-member user
-  dag new-cycle               Start-of-cycle full reset: verify the new billing cycle is
-                              live, rebuild every active user's cap from the full monthly
-                              pool, clear stale excluded-user overrides, rewrite the ledger
   dag set limit global [local|cloud] <acus> [org_id|org_name]
                               Set org-level agent limit(s), then live-GET verify each.
                               Gate defaults to local (local_agent.cycle_acu_limit);
@@ -84,34 +73,11 @@ Usage:
                               by N, bare N sets absolute, omitted recommends via auto-need;
                               quote multi-word org names
   dag org cap <org> [amount]  Alias for: dag org-cap
-  dag boost <email> [acus]    Reallocate ACUs to a heavy user from the lowest consumers
-                              (recommends amount + donors; omit [acus] to use the recommendation)
-  dag boost all               Boost every user needing attention (dashboard OVER + CRITICAL +
-                              WARNING) in one combined zero-sum run, most urgent first;
-                              recorded low-usage donors are DONOR-suppressed, not boosted;
-                              discovers every set live — no emails needed
-  dag boost                   Alias for: dag boost all (bare boost = plan for everyone)
-  dag boost-all               Alias for: dag boost all
-  dag boost.org <org_id|org_name>
-                              Boost all, scoped to one organization: recipients AND donors are
-                              only users billed to that org; donor Borrows net to zero inside
-                              the org, so the org gate moves only for forecast-funded ACUs
-  dag boost org <org>         Alias for: dag boost.org
-  dag boost-org <org>         Alias for: dag boost.org
-  dag boost over              Boost every user currently over budget (consumed >= cap) in one
-                              run, each funded zero-sum from the lowest consumers; discovers the
-                              over set live — no emails needed
-  dag over                    Alias for: dag boost over
-  dag boost warning           Boost every user approaching budget (dashboard WARNING/CRITICAL:
-                              0.85 <= consumed/cap < 1) before they go over, each funded
-                              zero-sum from the lowest consumers; discovers the warning set
-                              live — no emails needed
-  dag warning                 Alias for: dag boost warning
-  dag boost critical          Boost only users in the red zone (dashboard CRITICAL:
-                              0.95 <= consumed/cap < 1) about to go over, each funded
-                              zero-sum from the lowest consumers; discovers the critical
-                              set live — no emails needed
-  dag critical                Alias for: dag boost critical
+  dag budget-user <budget_id> <user_id> [permanent <acus>|temporary <acus>|clear]
+                              Read or update one user's limit on one active budget
+  Legacy account-wide user allocation is retired. Run 'dag budgets', then
+  'dag budget-user <budget_id> <user_id>'. Budget defaults belong to that budget's default tier.
+  Find a user ID with: dag usage --user-email <email> --json
   dag user <email>            Deep-dive one user's consumption and model usage (read-only)
   dag align <email>           Audit one user's model usage against the ACU routing deck
                               (DAG_ROUTING_DECK): model + effort + Fusion fit. Aligned =
@@ -119,8 +85,8 @@ Usage:
                               a 10-20 line director-style email draft for Outlook (read-only)
   dag routing <email>         Alias for: dag align
   dag usage [--json] [--top <n>]
-                              List every user's consumed ACUs, effective Local Agent cap,
-                              and consumed/cap ratio (read-only, local, no agent)
+  dag usage --user-email <email> --budget <budget_id> [--json]
+                              Read-only usage analytics; use --user-email to resolve an ID
   dag usage --user-email <email> [--json]
                               Resolve one email to a Devin user_id, then print that user's
                               current-cycle total ACUs plus daily/product breakdown
@@ -165,24 +131,17 @@ Examples:
   dag routing alice@corp.com
   dag usage --group "Platform Eng" --top 5
   dag --agent codex status
-  dag --devin boost alice@corp.com
+  dag --devin budget-user budget-123 'auth0|alice'
   dag --co status
   dag --cf status
   dag --deo status
   dag --def status
   dag --des status
-  dag --del boost over
-  dag --det boost over
-  dag --dey set-limits-new
+  dag --del budget-user budget-123 'auth0|alice'
   dag --defu status
-  dag --cxsh boost.org "Platform Eng"
-  dag set-limits alice@corp.com
-  dag flat-cap 250
-  dag boost all
-  dag boost.org "Platform Eng"
-  dag boost over
-  dag boost warning
-  dag boost critical
+  dag --cxsh org-cap "Platform Eng"
+  dag budget-user budget-123 'auth0|alice' temporary 250
+  dag usage --user-email alice@corp.com --json
   dag org-cap "Platform Eng" +300
   dag sessions
   dag sessions --hours 72 --insights
@@ -217,7 +176,7 @@ Config (environment.env; shell env vars override):
 
 Keys, one-time setup:
   Required — Devin API v3 service-user key (app.devin.ai > Settings > Service users,
-  enterprise-scoped, legacy permissions ViewAccountConsumption + ManageBilling + ViewOrgSessions/ViewAccountSessions + ViewAccountMetrics + ViewAccountMembership; unified beta budgets additionally require ManageAcuLimits):
+  enterprise-scoped, org usage permissions ViewAccountConsumption + ManageBilling + ViewOrgSessions/ViewAccountSessions + ViewAccountMetrics + ViewAccountMembership; budget policy requires ManageAcuLimits or delegated budget access):
     security add-generic-password -s devin-cog-key -a "$USER" -w 'cog_...'
     Fallback: export DEVIN_COG_KEY=cog_...
   Optional — Windsurf service key (windsurf.com/team/settings; Analytics Read +
@@ -225,6 +184,13 @@ Keys, one-time setup:
     security add-generic-password -s devin-service-key -a "$USER" -w '<key>'
     Fallback: export DEVIN_SERVICE_KEY=<key>
 EOF
+}
+
+dag_valid_budget_user_id() {
+  local value="$1"
+  [[ -n "$value" && "$value" != -* && "$value" != "." && "$value" != ".." &&
+    "$value" != *'/'* && "$value" != *'?'* && "$value" != *'#'* &&
+    "$value" != *[[:cntrl:]]* ]]
 }
 
 dag_prompt_group_name() {
@@ -312,31 +278,6 @@ dag_collect_group_name() {  # $1=label, rest=args; accepts --group[=x] or bare g
   print -r -- "$group"
 }
 
-dag_boost_org_context() {  # $1=invoked label, rest=org selector words; sets _dag_boost_org_context.
-  local label=$1
-  shift
-  typeset -ga _dag_boost_org_context=()
-  setopt local_options extended_glob
-  local selector="${(j: :)@}"
-  selector="${${selector##[[:space:]]#}%%[[:space:]]#}"
-  if [[ -z "$(print -r -- "$selector" | tr -d '[:space:]')" ]]; then
-    print -ru2 -- "${label}: requires an organization (usage: dag boost.org <org_id|org_name>)"
-    return 2
-  fi
-  if [[ "$selector" == -* || "$selector" == *@*.* ]]; then
-    print -ru2 -- "${label}: argument must be an org_id or org name (got: ${selector}); use dag boost <email> for one user"
-    return 2
-  fi
-  _dag_boost_org_context=(
-    "requested shell command: ${label} ${selector}"
-    "org selector: ${selector}"
-    "scope: boost all restricted to one organization — recipients (OVER, CRITICAL 0.95 <= consumed/cap < 1, WARNING 0.85 <= consumed/cap < 0.95) AND donors are only users billed to this org"
-    "org resolution: match org_id exactly, else org name case-insensitively and exactly via GET /v3/enterprise/organizations; no match or ambiguous name = stop and list orgs, never guess"
-    "no explicit user target — discover the org's three sets live, then run the boost + borrow flow for each recipient, most urgent first"
-    "donor-record suppression (hard rule 13): recorded current-cycle donors with consumed < 0.85 x baseline_cap are DONOR, never recipients — list them separately"
-  )
-}
-
 dag_org_cap_context() {  # $1=invoked label, rest=org words [+/-amount]; sets _dag_org_cap_context.
   local label=$1
   shift
@@ -404,7 +345,7 @@ dag_build_prompt() {  # $1 = command, rest = extra run-context lines
     print -r -- "## Existing DAG command playbooks"
     print -r -- ""
     local playbook
-    for playbook in set-limits set-limits-new flat-cap set-limits-global slg org-cap new-cycle boost boost-all boost-org over warning critical user status sessions models; do
+    for playbook in set-limits-global slg org-cap budget budget-user user status sessions models align; do
       print -r -- ""
       print -r -- "### ${playbook}"
       cat "${daemon_dir}/playbooks/${playbook}.md"
@@ -418,17 +359,18 @@ dag_build_prompt() {  # $1 = command, rest = extra run-context lines
   print -r -- "## Run context"
   print -r -- "- command: ${cmd}"
   print -r -- "- today: $(date +%F)"
-  print -r -- "- DAG_MONTHLY_ACU_POOL: ${DAG_MONTHLY_ACU_POOL}"
-  print -r -- "- compute_caps_jq: ${daemon_dir}/lib/compute-caps.jq"
-  print -r -- "- flat_cap_jq: ${daemon_dir}/lib/flat-cap.jq"
-  print -r -- "- boost_check_jq: ${daemon_dir}/lib/boost-check.jq"
-  print -r -- "- boost_plan_jq: ${daemon_dir}/lib/boost-plan.jq"
-  print -r -- "- borrow_caps_jq: ${daemon_dir}/lib/borrow-caps.jq"
-  print -r -- "- org_caps_jq: ${daemon_dir}/lib/org-caps.jq"
-  print -r -- "- org_rebalance_jq: ${daemon_dir}/lib/org-rebalance.jq"
-  print -r -- "- org ceiling: Σ every org's local + cloud caps <= ${DAG_MONTHLY_ACU_POOL} (DAG_MONTHLY_ACU_POOL); org-gate moves are zero-sum (except dag org-cap's explicit POOL HEADROOM/MIXED choice, ceiling-clamped)"
-  print -r -- "- ledger: ${DAG_STATE_DIR}/allocations.json"
-  print -r -- "- donor_record: ${DAG_STATE_DIR}/donors.json"
+  if [[ "$cmd" == (status|all-commands|set-limits-global|slg|org-cap) ]]; then
+    print -r -- "- DAG_MONTHLY_ACU_POOL: ${DAG_MONTHLY_ACU_POOL}"
+  fi
+  if [[ "$cmd" == (set-limits-global|slg|org-cap) ]]; then
+    print -r -- "- scope: legacy org gate planning only; never compare global user usage with a budget cap"
+    [[ "$cmd" == set-limits-global ]] && print -r -- "- borrow_caps_jq: ${daemon_dir}/lib/borrow-caps.jq"
+    [[ "$cmd" == set-limits-global ]] && print -r -- "- org_caps_jq: ${daemon_dir}/lib/org-caps.jq"
+    [[ "$cmd" == slg ]] && print -r -- "- org_caps_jq: ${daemon_dir}/lib/org-caps.jq"
+    [[ "$cmd" == org-cap ]] && print -r -- "- org_rebalance_jq: ${daemon_dir}/lib/org-rebalance.jq"
+    print -r -- "- org ceiling: Σ every org's local + cloud caps <= ${DAG_MONTHLY_ACU_POOL}; org gates are legacy-only"
+    print -r -- "- ledger: ${DAG_STATE_DIR}/allocations.json (orgs summary only)"
+  fi
   if [[ -n "${_dag_have_cog_key:-}" ]]; then
     print -r -- "- Devin v3 key: exported as DEVIN_COG_KEY in this shell. Never print it."
   else
@@ -539,6 +481,15 @@ main() {
   fi
   shift
 
+  case "$cmd" in
+    set-limits|set-limits-new|flat-cap|new-cycle|boost|boost.org|boost-org|boost-all|over|warning|critical)
+      if [[ "$cmd" != set-limits || "${1:-}" != global ]]; then
+        print -ru2 -- "dag ${cmd}: legacy account-wide user allocation is retired. Run 'dag budgets', then 'dag budget-user <budget_id> <user_id>' or use DAG dashboard > Budgets. For a budget-wide default use its default tier."
+        exit 2
+      fi
+      ;;
+  esac
+
   local -a context_lines
   context_lines=()
   case "$cmd" in
@@ -570,6 +521,28 @@ main() {
       [[ "$2" == temporary ]] && budget_field='temporary_cycle_acu_limit'
       [[ "$3" == clear ]] && budget_value='null'
       context_lines=("requested shell command: dag budget $1 $2 $3" "budget selector: $1" "field: $budget_field" "JSON value: $budget_value" 'scope: one unified budget; no donor cuts or zero-sum requirement; display parent and root account budget allocation warning before CONFIRM DAG WRITE')
+      ;;
+    budget-user)
+      local budget_user_mode="${3:-read-only}" budget_user_value='null'
+      if (( $# < 2 || $# > 4 )) ||
+        ! dag_valid_budget_user_id "${1:-}" ||
+        ! dag_valid_budget_user_id "${2:-}"; then
+        print -ru2 -- 'usage: dag budget-user <budget_id> <user_id> [permanent <acus>|temporary <acus>|clear]'
+        exit 2
+      fi
+      if (( $# == 3 )); then
+        [[ "$3" == clear ]] || {
+          print -ru2 -- 'usage: dag budget-user <budget_id> <user_id> [permanent <acus>|temporary <acus>|clear]'
+          exit 2
+        }
+      elif (( $# == 4 )); then
+        if [[ "$3" != (permanent|temporary) || ! "$4" =~ '^[0-9]{1,9}$' ]]; then
+          print -ru2 -- 'usage: dag budget-user <budget_id> <user_id> [permanent <acus>|temporary <acus>|clear]'
+          exit 2
+        fi
+        budget_user_value=$(( 10#$4 ))
+      fi
+      context_lines=("budget ID: $1" "user ID: $2" "mode: ${budget_user_mode}" "JSON value: ${budget_user_value:-null}")
       ;;
     setup-extract)
       source "${daemon_dir}/lib/setup-extract.zsh"
@@ -691,75 +664,7 @@ main() {
           "scope: seed explicit org-level Local Agent caps for every org with no explicit org cap, funded zero-sum by Borrowing headroom from explicitly capped orgs"
           "org caps come from computed live-consumption planning, not an explicit number — dag set limit global <acus> is the explicit deterministic setter"
         )
-      elif (( $# > 0 )); then
-        local target_email="${1:-}"
-        if [[ "$target_email" != *@*.* ]]; then
-          print -ru2 -- "dag set-limits: argument must be a user email (got: ${target_email:-<missing>})"
-          exit 2
-        fi
-        if (( $# > 1 )); then
-          print -ru2 -- "dag set-limits: takes at most one target email (got: $*)"
-          exit 2
-        fi
-        context_lines=(
-          "requested shell command: dag set-limits ${target_email}"
-          "target email: ${target_email}"
-          "scope: cap only this target user; do not cap any other uncapped users"
-          "Borrow from active capped donors using borrow-caps.jq; recipient list must contain exactly the target user"
-          "If the target already has an explicit cap, stop and suggest dag boost ${target_email} [acus] for increases or dag user ${target_email} for inspection"
-        )
       fi
-      ;;
-    set-limits-new) ;;
-    flat-cap)
-      local flat_word="${1:-}"
-      if [[ -z "$flat_word" ]]; then
-        print -ru2 -- "dag flat-cap: requires a positive integer ACU amount (usage: dag flat-cap <acus> [org_id|org_name|user_id|email|display_name])"
-        exit 2
-      fi
-      if (( $# > 2 )); then
-        print -ru2 -- "dag flat-cap: takes an ACU amount and at most one quoted org/user selector (got: $*)"
-        exit 2
-      fi
-      if [[ "$flat_word" != <0-> ]]; then
-        print -ru2 -- "dag flat-cap: amount must be a positive integer (got: ${flat_word})"
-        exit 2
-      fi
-      if (( ${#flat_word} > 9 )); then
-        print -ru2 -- "dag flat-cap: amount too large (got: ${flat_word}); use at most 9 digits"
-        exit 2
-      fi
-      local flat_value=$(( 10#$flat_word ))
-      if (( flat_value == 0 )); then
-        print -ru2 -- "dag flat-cap: amount 0 is not allowed — a zero cap is a block, not a flat plan"
-        exit 2
-      fi
-      local flat_selector="${2:-}"
-      if (( $# == 2 )) && [[ -z "$flat_selector" || "$flat_selector" == --* ]]; then
-        print -ru2 -- "dag flat-cap: selector must be a non-empty org/user value, not an option (got: ${flat_selector:-<empty>})"
-        exit 2
-      fi
-      context_lines=(
-        "requested shell command: dag flat-cap ${flat_value}${flat_selector:+ ${flat_selector}}"
-        "flat cap: ${flat_value} ACUs proposed per active current-member engineer in the selected scope; a user whose current-cycle Local Agent consumption already exceeds ${flat_value} gets at least ceil(consumed) — never set a cap below consumption"
-        "scope selector: ${flat_selector:-none — every active current-member engineer}"
-        "scope resolution: when a selector is present, compare it case-insensitively and exactly against org_id/org name and user_id/email/display name in the live rosters; ambiguous or missing matches stop without writes; org scope uses resolved billing_org_id, user scope uses the exact user_id"
-        "scope: show the included roster AND the excluded/inactive users in the selected scope for approval before planning; no out-of-scope user may appear in the write set"
-        "planner: every proposed cap, sum, and org delta comes from flat_cap_jq — no hand math (hard rule 1)"
-        "amount is planning input only; every write still requires CONFIRM DAG WRITE"
-      )
-      ;;
-    new-cycle)
-      if (( $# > 0 )); then
-        print -ru2 -- "dag new-cycle: takes no arguments (got: $*); it rebuilds the whole cap table for the new cycle"
-        exit 2
-      fi
-      context_lines=(
-        "requested shell command: dag new-cycle"
-        "scope: start-of-cycle full reset — rebuild every active user's Local Agent cap from DAG_MONTHLY_ACU_POOL"
-        "guard: confirm a NEW cycle is actually current (cycle start within ~3 days or consumed near zero); if the old cycle is still running, warn loudly and require explicit confirmation before any write"
-        "ledger: rewrite fresh with the new cycle epochs; do not merge old-cycle data"
-      )
       ;;
     status)
       if (( $# > 0 )); then
@@ -771,7 +676,7 @@ main() {
             "idp group name: ${group_name}"
             "scope: exact IDP group match; report only users whose idp_role_assignments include this idp_group_name"
             "membership source: GET /v3/enterprise/members/idp-users with pagination; requires ViewAccountMembership"
-            "usage focus: detailed per-user current-cycle usage/status, plus last 3 days daily/product pattern"
+            "usage focus: consumption only; budget-scoped user policies require dag budget-user"
             "no writes: GET-only status mode"
           )
         else
@@ -789,7 +694,7 @@ main() {
         "idp group name: ${group_name}"
         "scope: exact IDP group match; report only users whose idp_role_assignments include this idp_group_name"
         "membership source: GET /v3/enterprise/members/idp-users with pagination; requires ViewAccountMembership"
-        "usage focus: detailed per-user current-cycle usage/status, plus last 3 days daily/product pattern"
+        "usage focus: consumption only; budget-scoped user policies require dag budget-user"
         "no writes: GET-only status mode"
       )
       ;;
@@ -840,131 +745,6 @@ main() {
       else
         context_lines=("requested shell command: dag all-commands" "generic task: not provided — start by asking the user what Devin/API task they want to explore or automate" "spin-up trigger phrase: spin it up")
       fi
-      ;;
-    boost)
-      if [[ -z "${1:-}" || "${1:-}" == "all" ]]; then
-        local boost_all_invoked="dag boost${1:+ all}"
-        (( $# )) && shift
-        if (( $# > 0 )); then
-          print -ru2 -- "dag boost all: takes no arguments (got: $*); it boosts every OVER/CRITICAL/WARNING user"
-          exit 2
-        fi
-        cmd="boost-all"
-        context_lines=(
-          "requested shell command: ${boost_all_invoked}"
-          "scope: every user needing attention in one combined zero-sum run — OVER (consumed >= effective Local Agent cap), CRITICAL (0.95 <= consumed/cap < 1), and WARNING (0.85 <= consumed/cap < 0.95)"
-          "no explicit target — discover all three sets live, then run the boost + borrow flow for each recipient, most urgent first: over (most-over first), then critical, then warning (highest ratio first)"
-          "donor-record suppression (hard rule 13): recorded current-cycle donors with consumed < 0.85 x baseline_cap are DONOR, never recipients — list them separately"
-        )
-      elif [[ "${1:-}" == "over" ]]; then
-        shift
-        if (( $# > 0 )); then
-          print -ru2 -- "dag boost over: takes no arguments (got: $*); it boosts every user currently over budget"
-          exit 2
-        fi
-        cmd="over"
-        context_lines=(
-          "requested shell command: dag boost over"
-          "scope: all users currently over budget (state OVER: consumed >= effective Local Agent cap)"
-          "no explicit target — discover the over set live, then run the boost + borrow flow for each over user"
-        )
-      elif [[ "${1:-}" == "warning" ]]; then
-        shift
-        if (( $# > 0 )); then
-          print -ru2 -- "dag boost warning: takes no arguments (got: $*); it boosts every user currently approaching budget"
-          exit 2
-        fi
-        cmd="warning"
-        context_lines=(
-          "requested shell command: dag boost warning"
-          "scope: all users currently approaching budget (dashboard states WARNING/CRITICAL: 0.85 <= consumed / effective Local Agent cap < 1)"
-          "no explicit target — discover the warning set live, then run the boost + borrow flow for each warning-band user"
-        )
-      elif [[ "${1:-}" == "critical" ]]; then
-        shift
-        if (( $# > 0 )); then
-          print -ru2 -- "dag boost critical: takes no arguments (got: $*); it boosts every user currently in the critical band"
-          exit 2
-        fi
-        cmd="critical"
-        context_lines=(
-          "requested shell command: dag boost critical"
-          "scope: only users currently in the red zone (dashboard state CRITICAL: 0.95 <= consumed / effective Local Agent cap < 1)"
-          "no explicit target — discover the critical set live, then run the boost + borrow flow for each critical-band user"
-        )
-      elif [[ "${1:-}" == "org" ]]; then
-        shift
-        cmd="boost-org"
-        dag_boost_org_context "dag boost org" "$@" || exit $?
-        context_lines=("${_dag_boost_org_context[@]}")
-      else
-        local email="${1:-}" amount="${2:-}"
-        if [[ "$email" != *@*.* ]]; then
-          print -ru2 -- "dag boost: first argument must be a user email (got: ${email:-<missing>})"
-          exit 2
-        fi
-        if [[ -n "$amount" && "$amount" != <1-> ]]; then
-          print -ru2 -- "dag boost: optional second argument must be a positive integer ACU amount (got: ${amount})"
-          exit 2
-        fi
-        context_lines=("boost target: ${email}")
-        if [[ -n "$amount" ]]; then
-          context_lines+=("requested increment: ${amount} ACUs — planning input only; it is not write authorization")
-        else
-          context_lines+=("requested increment: none — derive the recommendation from the user's run-rate projection; the result is planning input only, not write authorization")
-        fi
-      fi
-      ;;
-    boost.org|boost-org)
-      local boost_org_invoked="dag ${cmd}"
-      cmd="boost-org"
-      dag_boost_org_context "$boost_org_invoked" "$@" || exit $?
-      context_lines=("${_dag_boost_org_context[@]}")
-      ;;
-    boost-all)
-      if (( $# > 0 )); then
-        print -ru2 -- "dag boost-all: takes no arguments (got: $*); it boosts every OVER/CRITICAL/WARNING user"
-        exit 2
-      fi
-      context_lines=(
-        "requested shell command: dag boost-all"
-        "scope: every user needing attention in one combined zero-sum run — OVER (consumed >= effective Local Agent cap), CRITICAL (0.95 <= consumed/cap < 1), and WARNING (0.85 <= consumed/cap < 0.95)"
-        "no explicit target — discover all three sets live, then run the boost + borrow flow for each recipient, most urgent first: over (most-over first), then critical, then warning (highest ratio first)"
-        "donor-record suppression (hard rule 13): recorded current-cycle donors with consumed < 0.85 x baseline_cap are DONOR, never recipients — list them separately"
-      )
-      ;;
-    over)
-      if (( $# > 0 )); then
-        print -ru2 -- "dag over: takes no arguments (got: $*); it boosts every user currently over budget"
-        exit 2
-      fi
-      context_lines=(
-        "requested shell command: dag over"
-        "scope: all users currently over budget (state OVER: consumed >= effective Local Agent cap)"
-        "no explicit target — discover the over set live, then run the boost + borrow flow for each over user"
-      )
-      ;;
-    warning)
-      if (( $# > 0 )); then
-        print -ru2 -- "dag warning: takes no arguments (got: $*); it boosts every user currently approaching budget"
-        exit 2
-      fi
-      context_lines=(
-        "requested shell command: dag warning"
-        "scope: all users currently approaching budget (dashboard states WARNING/CRITICAL: 0.85 <= consumed / effective Local Agent cap < 1)"
-        "no explicit target — discover the warning set live, then run the boost + borrow flow for each warning-band user"
-      )
-      ;;
-    critical)
-      if (( $# > 0 )); then
-        print -ru2 -- "dag critical: takes no arguments (got: $*); it boosts every user currently in the critical band"
-        exit 2
-      fi
-      context_lines=(
-        "requested shell command: dag critical"
-        "scope: only users currently in the red zone (dashboard state CRITICAL: 0.95 <= consumed / effective Local Agent cap < 1)"
-        "no explicit target — discover the critical set live, then run the boost + borrow flow for each critical-band user"
-      )
       ;;
     user)
       local user_email="${1:-}"
@@ -1022,7 +802,7 @@ main() {
     else
       print -ru2 -- "dag: no Devin API v3 service-user key (cog_...) found."
       print -ru2 -- "  Create one at app.devin.ai > Settings > Service users (enterprise-scoped),"
-      print -ru2 -- "  permissions: legacy ViewAccountConsumption, ManageBilling, ViewOrgSessions, ViewAccountMetrics; unified beta budgets additionally require ManageAcuLimits."
+      print -ru2 -- "  permissions: org usage ViewAccountConsumption, ManageBilling, ViewOrgSessions, ViewAccountMetrics; budget policy ManageAcuLimits or delegated budget access."
       print -ru2 -- "  Keychain: security add-generic-password -s ${DAG_COG_KEYCHAIN_SERVICE:-devin-cog-key} -a \"\$USER\" -w 'cog_...'"
       print -ru2 -- "  Or: export DEVIN_COG_KEY=cog_..."
       exit 1

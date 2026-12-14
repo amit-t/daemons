@@ -9,11 +9,10 @@
 #                           cloud_agent cycle caps); limits == {} when degraded> \
 #     --slurpfile users    <enterprise members/users response> \
 #     --slurpfile userd    <stream of {user_id, daily} docs, one per user> \
-#     --slurpfile userl    <stream of {user_id, limits} docs, one per user> \
-#     --slurpfile defaultl <default user ACU-limit response> \
-#     --slurpfile donorrec <{available, donors} cycle-scoped donor record: users
-#                           whose caps DAG Borrows reduced this cycle; stale or
-#                           missing records arrive as {available:false,donors:{}}> \
+#     --slurpfile userl    <empty collector input; retained for legacy fixtures> \
+#     --slurpfile defaultl <{"scope":"budget"} for collection; markerless legacy
+#                           fixtures retain their historical calculations> \
+#     --slurpfile donorrec <empty collector input; retained for legacy fixtures> \
 #     --slurpfile sessions <{available, items} Devin Cloud sessions for the cycle> \
 #     --slurpfile modela   <{available, stale, reason, fetched_at, rows} Windsurf model/IDE analytics> \
 #     --slurpfile prevc    <{available, reason, after, before, enterprise, users}
@@ -175,7 +174,7 @@ def org_status($consumed; $limit; $projected):
 # Worst-of for an org's two meters: the row-level status drives the table badge
 # and the filter chips, so it must reflect the more alarming meter.
 def status_rank:
-  {"cloud_off": -1, "ok": 0, "uncapped": 1, "blocked": 2, "warning": 3, "critical": 4,
+  {"unavailable": -2, "cloud_off": -1, "ok": 0, "uncapped": 1, "blocked": 2, "warning": 3, "critical": 4,
    "forecast_over": 5, "over": 6}[.];
 def worst_status($a; $b): if ($a | status_rank) >= ($b | status_rank) then $a else $b end;
 
@@ -271,8 +270,20 @@ def donor_suppressed($raw; $consumed; $drec):
        then ($olim.cloud_agent.cycle_acu_limit // null)
        elif ($olim | length) == 0 then $o.max_cycle_acu_limit
        else null end) as $cloud_limit
-    | org_meter($p.cascade + $p.terminal; $local_limit; $elapsed_days; $cycle_days) as $local
-    | org_meter($p.devin; $cloud_limit; $elapsed_days; $cycle_days) as $cloud
+    | (if $olim.legacy_unavailable == true
+       then {consumed: (($p.cascade + $p.terminal) | r2), limit: null,
+             daily_run_rate: ((($p.cascade + $p.terminal) / $elapsed_days) | r2),
+             projected: (((($p.cascade + $p.terminal) / $elapsed_days) * $cycle_days) | r2),
+             pct_limit: null, status: "unavailable"}
+       else org_meter($p.cascade + $p.terminal; $local_limit; $elapsed_days; $cycle_days)
+       end) as $local
+    | (if $olim.legacy_unavailable == true
+       then {consumed: ($p.devin | r2), limit: null,
+             daily_run_rate: (($p.devin / $elapsed_days) | r2),
+             projected: ((($p.devin / $elapsed_days) * $cycle_days) | r2),
+             pct_limit: null, status: "unavailable"}
+       else org_meter($p.devin; $cloud_limit; $elapsed_days; $cycle_days)
+       end) as $cloud
     # Policy default keeps every org cloud gate at 0 (only `dag set limit
     # global cloud` raises it), so a zeroed idle cloud gate is deliberate:
     # rewrite blocked -> cloud_off (rank -1, never drives the row badge).
@@ -305,6 +316,7 @@ def donor_suppressed($raw; $consumed; $drec):
 | ($userd | map({key: .user_id, value: (.daily.total_acus // 0)}) | from_entries) as $user_consumed
 | ($userl | map({key: .user_id, value: (.limits // {})}) | from_entries) as $user_limits
 | ($defaultl[0].local_agent.cycle_acu_limit // null) as $default_user_limit
+| (($defaultl[0].scope // "") == "budget") as $budget_user_limits
 | (($donorrec[0] // {available: false, donors: {}}) | .donors // {}) as $donor_map
 | ($userd | map({key: .user_id, value: (.daily.consumption_by_date // [])}) | from_entries) as $user_daily
 | (($sess.items // []) | map(select(.user_id != null)) | group_by(.user_id)
@@ -324,10 +336,14 @@ def donor_suppressed($raw; $consumed; $drec):
     user_id: .user_id,
     email: (.email // "" | normalized_email),
     billing_org_id: (
-      (($user_limits[.user_id] // {}).local_agent.billing_org_id)
-      // (($user_limits[.user_id] // {}).billing_org_id)
-      // ([(.role_assignments[]?.org_id // empty)] | first)
-      // null
+      if $budget_user_limits then
+        ([(.role_assignments[]?.org_id // empty)] | unique | if length == 1 then .[0] else null end)
+      else
+        (($user_limits[.user_id] // {}).local_agent.billing_org_id)
+        // (($user_limits[.user_id] // {}).billing_org_id)
+        // ([(.role_assignments[]?.org_id // empty)] | first)
+        // null
+      end
     )
   })) as $member_keys
 | ($member_keys | map(select(.user_id != "")) | group_by(.user_id)
@@ -352,15 +368,18 @@ def donor_suppressed($raw; $consumed; $drec):
     . as $u
     | ($user_consumed[$u.user_id] // 0) as $uc
     | ($user_limits[$u.user_id] // {}) as $lim
-    | ($lim.local_agent.cycle_acu_limit // null) as $explicit_limit
-    | (if $explicit_limit == null then $default_user_limit else $explicit_limit end) as $effective_limit
+    | ($lim.local_agent.cycle_acu_limit // null) as $legacy_explicit_limit
+    | (if $legacy_explicit_limit == null then $default_user_limit else $legacy_explicit_limit end) as $legacy_effective_limit
+    | (if $budget_user_limits then null else $legacy_explicit_limit end) as $explicit_limit
+    | (if $budget_user_limits then null else $default_user_limit end) as $user_default_limit
+    | (if $budget_user_limits then null else $legacy_effective_limit end) as $effective_limit
     | (($user_daily[$u.user_id] // []) | day_points) as $udaily
     | (if $oa.available then ($output_by_user[$u.user_id] // []) else [] end) as $output_rows_for_user
     | ($ma_by_user[$u.user_id] // $ma_by_email[$u.email] // []) as $ma_rows
     | ($donor_map[$u.email // ""] // null) as $drec
     | ($uc / $elapsed_days * $cycle_days) as $uproj
-    | user_status($uc; $effective_limit) as $raw_status
-    | donor_suppressed($raw_status; $uc; $drec) as $suppressed
+    | (if $budget_user_limits then null else user_status($uc; $effective_limit) end) as $raw_status
+    | (if $budget_user_limits then false else donor_suppressed($raw_status; $uc; $drec) end) as $suppressed
     | {
         user_id: $u.user_id,
         email: ($u.email // ""),
@@ -369,27 +388,32 @@ def donor_suppressed($raw; $consumed; $drec):
         explicit_cycle_acu_limit: $explicit_limit,
         default_cycle_acu_limit: $default_user_limit,
         effective_cycle_acu_limit: $effective_limit,
-        cap_source: (if $explicit_limit != null then "explicit"
-                     elif $default_user_limit != null then "default"
+        cap_source: (if $budget_user_limits then null
+                     elif $explicit_limit != null then "explicit"
+                     elif $user_default_limit != null then "default"
                      else "uncapped" end),
         # Live API (verified 2026-08-10) nests attribution under local_agent:
         #   {"local_agent": {"cycle_acu_limit": N, "billing_org_id": "org-…"}}
         # Tolerate a top-level billing_org_id (older shape), then fall back to
         # the roster's first org-scoped role assignment so users without any
         # explicit ACU-limit setting still attribute to their org.
-        billing_org_id: ($lim.local_agent.billing_org_id
-                         // $lim.billing_org_id
-                         // ([$u.role_assignments[]?.org_id | select(. != null)] | first)
-                         // null),
+        billing_org_id: (if $budget_user_limits
+                         then ([$u.role_assignments[]?.org_id | select(. != null)] | unique
+                               | if length == 1 then .[0] else null end)
+                         else ($lim.local_agent.billing_org_id
+                               // $lim.billing_org_id
+                               // ([$u.role_assignments[]?.org_id | select(. != null)] | first)
+                               // null)
+                         end),
         headroom: (if $effective_limit == null then null else (($effective_limit - $uc) | r2) end),
         pct_limit: (if ($effective_limit // 0) == 0 then null
                     else (($uc / $effective_limit) | r3) end),
         daily_run_rate: (($uc / $elapsed_days) | r2),
         projected: ($uproj | r2),
-        forecast: user_forecast($uproj; $effective_limit),
-        status: (if $suppressed then "donor" else $raw_status end),
+        forecast: (if $budget_user_limits then null else user_forecast($uproj; $effective_limit) end),
+        status: (if $budget_user_limits then null elif $suppressed then "donor" else $raw_status end),
         raw_status: $raw_status,
-        donor: (if $drec == null then null else {
+        donor: (if $budget_user_limits or $drec == null then null else {
           baseline_cap: ($drec.baseline_cap // null),
           given_total: ($drec.given_total // 0),
           last_given_at: ($drec.last_given_at // null),
@@ -429,13 +453,14 @@ def donor_suppressed($raw; $consumed; $drec):
    | map({key: .[0].billing_org_id, value: ([.[].explicit_cycle_acu_limit] | add)})
    | from_entries) as $org_explicit_caps
 | ($org_rows | map(. + {
-    sum_explicit_user_caps: ($org_explicit_caps[.org_id] // 0),
-    user_cap_overcommit: (if .local.limit == null then null
+    sum_explicit_user_caps: (if $budget_user_limits then null else ($org_explicit_caps[.org_id] // 0) end),
+    user_cap_overcommit: (if $budget_user_limits or .local.limit == null then null
       else (($org_explicit_caps[.org_id] // 0) - .local.limit) end),
     output: (if $oa.available and $oa.state != "no_data" then output_info($output_by_org[.org_id] // []) else null end)
   })) as $org_rows
 | {
     generated_at: $generated_at,
+    user_limit_scope: (if $budget_user_limits then "budget" else "legacy" end),
     refresh: {
       enabled: ($refresh_min != null),
       interval_minutes: $refresh_min,
@@ -459,12 +484,12 @@ def donor_suppressed($raw; $consumed; $drec):
       projected_over_under: (($pool - $projected) | r2),
       verdict: (if $projected > $pool then "OVER" else "UNDER" end)
     },
-    cap_totals: {
+    cap_totals: (if $budget_user_limits then null else {
       effective_user_cycle_acu_limit: (([$user_rows[] | select(.effective_cycle_acu_limit != null) | .effective_cycle_acu_limit] | add // 0) | r2),
       capped_users: ([$user_rows[] | select(.effective_cycle_acu_limit != null)] | length),
       uncapped_users: ([$user_rows[] | select(.effective_cycle_acu_limit == null)] | length),
       zero_cap_users: ([$user_rows[] | select(.effective_cycle_acu_limit == 0)] | length)
-    },
+    } end),
     product_split: (["devin", "cascade", "terminal", "review"] | map(
       . as $p
       | {product: $p,
@@ -585,7 +610,10 @@ def donor_suppressed($raw; $consumed; $drec):
       + [$user_rows[] | select(.status == "over")
         | "\(.email) is OVER effective user cap: \(.consumed) of \(.effective_cycle_acu_limit) ACUs consumed"]
       + (if $unattributed > 0
-         then ["\($unattributed | r2) ACUs (\((($unattributed / ([$consumed, 0.0001] | max)) * 100) | round)% of enterprise burn) are attributed to no organization — users without billing_org_id; org caps cannot gate that usage"]
+         then [if $budget_user_limits
+               then "\($unattributed | r2) ACUs are not present in organization totals"
+               else "\($unattributed | r2) ACUs (\((($unattributed / ([$consumed, 0.0001] | max)) * 100) | round)% of enterprise burn) are attributed to no organization — users without billing_org_id; org caps cannot gate that usage"
+               end]
          else [] end)
       + [$org_rows[]
          | select(.user_cap_overcommit != null and .user_cap_overcommit > 0)

@@ -42,6 +42,7 @@ interface Props {
   outputPeriod?: 'current' | 'previous'
   onOutputPeriodChange?: (period: 'current' | 'previous') => void
   orgs: OrgRow[]
+  budgetUserLimits?: boolean
   onClose: () => void
 }
 
@@ -226,6 +227,7 @@ export function UserDetail({
   outputPeriod = 'current',
   onOutputPeriodChange,
   orgs,
+  budgetUserLimits = false,
   onClose,
 }: Props) {
   const shownOutputAnalytics =
@@ -298,14 +300,14 @@ export function UserDetail({
             </div>
           </div>
           <div className="detail-header-right">
-            <StatusBadge status={user.status} />
+            {!budgetUserLimits && user.status && <StatusBadge status={user.status} />}
             <button className="detail-close" type="button" onClick={onClose} aria-label="close">
               ✕
             </button>
           </div>
         </header>
 
-        {user.donor ? (
+        {!budgetUserLimits && user.donor ? (
           <div className="detail-donor-note">
             Recorded donor this cycle: gave {fmt(user.donor.given_total)} ACUs
             {user.donor.baseline_cap !== null
@@ -322,17 +324,16 @@ export function UserDetail({
             <div className="card-label">Current cycle ACUs</div>
             <div className="card-value">{fmt(user.consumed)}</div>
             <div className="card-sub">
-              cap {capText}
-              {user.pct_limit !== null ? ` · ${fmtPct(user.pct_limit)} used` : ''}
+              {budgetUserLimits ? 'enterprise consumption' : <>cap {capText}{user.pct_limit !== null ? ` · ${fmtPct(user.pct_limit)} used` : ''}</>}
             </div>
           </div>
-          <div className={`card ${user.headroom !== null && user.headroom < 0 ? 'bad' : ''}`}>
+          {!budgetUserLimits && <div className={`card ${user.headroom !== null && user.headroom < 0 ? 'bad' : ''}`}>
             <div className="card-label">Headroom</div>
             <div className={`card-value ${user.headroom !== null && user.headroom < 0 ? 'bad' : ''}`}>
               {fmt(user.headroom)}
             </div>
             <div className="card-sub">ACUs left under cap</div>
-          </div>
+          </div>}
           <div className={`card ${user.forecast === 'over' ? 'bad' : ''}`}>
             <div className="card-label">Projected @ cycle end</div>
             <div className={`card-value ${user.forecast === 'over' ? 'bad' : ''}`}>
@@ -343,7 +344,8 @@ export function UserDetail({
                 'regenerate data.json for the forecast'
               ) : (
                 <>
-                  run rate {fmt(user.daily_run_rate)}/day · <ForecastBadge forecast={user.forecast} />
+                  run rate {fmt(user.daily_run_rate)}/day
+                  {!budgetUserLimits && <> · <ForecastBadge forecast={user.forecast} /></>}
                 </>
               )}
             </div>
@@ -382,7 +384,7 @@ export function UserDetail({
                 width={48}
               />
               <Tooltip content={<DailyTooltip />} cursor={{ stroke: 'rgba(255,178,36,0.25)' }} />
-              {user.effective_cycle_acu_limit !== null &&
+              {!budgetUserLimits && user.effective_cycle_acu_limit !== null &&
                 user.effective_cycle_acu_limit > 0 &&
                 cycle.cycle_days > 0 && (
                   <ReferenceLine

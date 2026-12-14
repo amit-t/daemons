@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom/vitest'
 import App from './App'
-import type { DashboardData } from './types'
+import type { DashboardData, OrgRow, UserRow } from './types'
 
 const dashboardHook = vi.hoisted(() => ({ useDashboardData: vi.fn() }))
 vi.mock('./useDashboardData', () => dashboardHook)
@@ -88,9 +88,46 @@ const data = {
   warnings: [],
 } as unknown as DashboardData
 
-function mockHook() {
+const spentUser: UserRow = {
+  user_id: 'auth0|alice',
+  email: 'alice@example.com',
+  name: 'Alice',
+  consumed: 42,
+  explicit_cycle_acu_limit: null,
+  default_cycle_acu_limit: null,
+  effective_cycle_acu_limit: null,
+  cap_source: null,
+  billing_org_id: null,
+  headroom: null,
+  pct_limit: null,
+  projected: 50,
+  forecast: null,
+  status: null,
+  raw_status: null,
+  donor: null,
+  daily: [],
+  product_totals: { devin: 42, cascade: 0, terminal: 0, review: 0 },
+  sessions: null,
+  models: [],
+  ides: [],
+}
+
+const unavailableOrg: OrgRow = {
+  org_id: 'org-unavailable',
+  name: 'Unavailable Org',
+  consumed: 10,
+  daily_run_rate: 1,
+  projected: 10,
+  max_session_acu_limit: null,
+  products: { devin: 0, cascade: 10, terminal: 0, review: 0 },
+  local: { consumed: 10, limit: null, daily_run_rate: 1, projected: 10, pct_limit: null, status: 'unavailable' },
+  cloud: { consumed: 0, limit: 500, daily_run_rate: 0, projected: 0, pct_limit: 0, status: 'ok' },
+  status: 'unavailable',
+}
+
+function mockHook(overrides: Partial<DashboardData> = {}) {
   dashboardHook.useDashboardData.mockReturnValue({
-    data,
+    data: { ...data, ...overrides },
     error: null,
     stale: false,
     status: { state: 'static', pct: 100, phase: '', detail: '', interval_seconds: 0, next_refresh_epoch: null, updated_at_epoch: 0, generated_at: data.generated_at },
@@ -165,5 +202,34 @@ describe('left-side navigation', () => {
     expect(screen.getByRole('heading', { name: /last month/i })).toBeInTheDocument()
     expect(screen.getByText('Last month total')).toBeInTheDocument()
     expect(screen.getByText('1,200')).toBeInTheDocument()
+  })
+
+  test('budget mode hides user-cap overview metrics and links to Budgets', () => {
+    mockHook({ user_limit_scope: 'budget', cap_totals: null })
+    render(<App />)
+
+    expect(screen.queryByText('Capped user total')).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /open budgets to inspect a user's policy/i })).toHaveAttribute('href', '#/budgets')
+  })
+
+  test('budget mode labels org gate totals as known caps and calls out unavailable orgs', () => {
+    mockHook({ user_limit_scope: 'budget', cap_totals: null, orgs: [unavailableOrg] })
+    render(<App />)
+
+    expect(screen.getByText('Legacy org gates')).toBeInTheDocument()
+    expect(screen.getByText(/Known local \+ cloud gate caps · 0 capped orgs · 1 unavailable/)).toBeInTheDocument()
+    expect(screen.queryByText(/under 24,000 ceiling/)).not.toBeInTheDocument()
+  })
+
+  test('budget-mode Users view keeps consumption and hides legacy cap metrics', () => {
+    mockHook({ user_limit_scope: 'budget', cap_totals: null, users: [spentUser] })
+    window.location.hash = '#/users'
+    render(<App />)
+
+    expect(screen.getByText('42')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /open budgets to inspect a user's policy/i })).toHaveAttribute('href', '#/budgets')
+    for (const label of ['Effective cap', 'Headroom', '% of cap', 'Status', 'Forecast', 'Cap source']) {
+      expect(screen.queryByRole('columnheader', { name: label })).not.toBeInTheDocument()
+    }
   })
 })

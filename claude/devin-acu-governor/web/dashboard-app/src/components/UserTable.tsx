@@ -108,7 +108,7 @@ function makeColumns(onSelect: (u: UserRow) => void, orgNameOf: (id: string | nu
       sortValue: (u) => u.pct_limit,
       render: (u) => (
         <>
-          <Meter pct={u.pct_limit} status={u.status} />
+          <Meter pct={u.pct_limit} status={u.status ?? 'uncapped'} />
           {fmtPct(u.pct_limit)}
         </>
       ),
@@ -123,8 +123,8 @@ function makeColumns(onSelect: (u: UserRow) => void, orgNameOf: (id: string | nu
     {
       key: 'status',
       label: 'Status',
-      sortValue: (u) => STATUSES.indexOf(u.status),
-      render: (u) => <StatusBadge status={u.status} />,
+      sortValue: (u) => (u.status ? STATUSES.indexOf(u.status) : null),
+      render: (u) => (u.status ? <StatusBadge status={u.status} /> : '—'),
     },
     {
       key: 'forecast',
@@ -158,25 +158,29 @@ export function UserTable({
   users,
   orgs,
   onSelect,
+  budgetUserLimits = false,
 }: {
   users: UserRow[]
   orgs: OrgRow[]
   onSelect: (u: UserRow) => void
+  budgetUserLimits?: boolean
 }) {
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState<Set<UserStatus>>(new Set())
   const [sourceFilter, setSourceFilter] = useState<Set<CapSource>>(new Set())
   const orgNames = useMemo(() => new Map(orgs.map((o) => [o.org_id, o.name])), [orgs])
-  const columns = useMemo(
-    () => makeColumns(onSelect, (id) => (id ? (orgNames.get(id) ?? null) : null)),
-    [onSelect, orgNames],
-  )
+  const columns = useMemo(() => {
+    const all = makeColumns(onSelect, (id) => (id ? (orgNames.get(id) ?? null) : null))
+    return budgetUserLimits
+      ? all.filter((column) => !['cap', 'headroom', 'pct', 'status', 'forecast', 'cap_source'].includes(column.key))
+      : all
+  }, [onSelect, orgNames, budgetUserLimits])
 
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase()
     return users.filter((u) => {
-      if (statusFilter.size && !statusFilter.has(u.status)) return false
-      if (sourceFilter.size && !sourceFilter.has(u.cap_source)) return false
+      if (!budgetUserLimits && statusFilter.size && (!u.status || !statusFilter.has(u.status))) return false
+      if (!budgetUserLimits && sourceFilter.size && (!u.cap_source || !sourceFilter.has(u.cap_source))) return false
       if (
         q &&
         !u.email.toLowerCase().includes(q) &&
@@ -187,7 +191,7 @@ export function UserTable({
         return false
       return true
     })
-  }, [users, query, statusFilter, sourceFilter, orgNames])
+  }, [users, query, statusFilter, sourceFilter, orgNames, budgetUserLimits])
 
   function toggleIn<T>(set: Set<T>, v: T, apply: (s: Set<T>) => void) {
     const next = new Set(set)
@@ -199,7 +203,7 @@ export function UserTable({
   return (
     <section className="panel">
       <h2 className="panel-title">
-        User caps
+        {budgetUserLimits ? 'Users' : 'User caps'}
         <span className="spacer" />
         <span className="controls">
           <input
@@ -210,7 +214,10 @@ export function UserTable({
           />
         </span>
       </h2>
-      <div className="controls" style={{ marginBottom: 12 }}>
+      {budgetUserLimits && (
+        <p>User limits are per budget. <a href="#/budgets">Open Budgets to inspect a user's policy.</a></p>
+      )}
+      {!budgetUserLimits && <div className="controls" style={{ marginBottom: 12 }}>
         {STATUSES.filter((s) => users.some((u) => u.status === s)).map((s) => (
           <button
             key={s}
@@ -230,7 +237,7 @@ export function UserTable({
             cap: {c} ({users.filter((u) => u.cap_source === c).length})
           </button>
         ))}
-      </div>
+      </div>}
       <SortableTable
         columns={columns}
         rows={rows}

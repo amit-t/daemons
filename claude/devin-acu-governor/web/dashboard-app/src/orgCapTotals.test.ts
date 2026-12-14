@@ -6,6 +6,10 @@ function meter(limit: number | null): OrgMeter {
   return { consumed: 0, limit, daily_run_rate: 0, projected: 0, pct_limit: null, status: 'ok' }
 }
 
+function unavailableMeter(): OrgMeter {
+  return { consumed: 0, limit: null, daily_run_rate: 0, projected: 0, pct_limit: null, status: 'unavailable' }
+}
+
 function org(id: string, local: number | null, cloud: number | null): OrgRow {
   return {
     org_id: id,
@@ -41,6 +45,7 @@ describe('orgCapTotals', () => {
       limit_total: 0,
       capped_orgs: 0,
       uncapped_orgs: 0,
+      unavailable_orgs: 0,
       ceiling: null,
       over_ceiling: false,
       ceiling_headroom: null,
@@ -75,6 +80,18 @@ describe('orgCapTotals', () => {
     const t = orgCapTotals([org('a', 100, 0)])
     expect(t.ceiling).toBeNull()
     expect(t.over_ceiling).toBe(false)
+    expect(t.ceiling_headroom).toBeNull()
+  })
+
+  it('excludes unavailable orgs from uncapped count and suppresses partial headroom', () => {
+    const unavailable = {
+      ...org('b', null, null),
+      local: unavailableMeter(),
+    }
+    const t = orgCapTotals([org('a', 20000, 0), unavailable], 24000)
+    expect(t.limit_total).toBe(20000)
+    expect(t.uncapped_orgs).toBe(0)
+    expect(t.unavailable_orgs).toBe(1)
     expect(t.ceiling_headroom).toBeNull()
   })
 })

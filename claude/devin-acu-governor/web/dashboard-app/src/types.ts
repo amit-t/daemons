@@ -12,6 +12,7 @@ export type OrgStatus =
   | 'blocked'
   | 'uncapped'
   | 'cloud_off'
+  | 'unavailable'
 export type UserStatus = 'ok' | 'warning' | 'critical' | 'over' | 'blocked' | 'uncapped' | 'donor'
 // Cycle-end run-rate forecast vs the allocated cap. null = uncapped.
 export type UserForecast = 'under' | 'close' | 'over'
@@ -238,7 +239,7 @@ export interface UserRow {
   explicit_cycle_acu_limit: number | null
   default_cycle_acu_limit: number | null
   effective_cycle_acu_limit: number | null
-  cap_source: CapSource
+  cap_source: CapSource | null
   billing_org_id: string | null
   headroom: number | null
   pct_limit: number | null
@@ -247,9 +248,9 @@ export interface UserRow {
   daily_run_rate?: number
   projected?: number
   forecast?: UserForecast | null
-  status: UserStatus
+  status: UserStatus | null
   // Optional: absent in data.json snapshots generated before the donor record.
-  raw_status?: UserStatus
+  raw_status?: UserStatus | null
   donor?: UserDonorInfo | null
   daily: DailyPoint[]
   product_totals: UserProductTotals
@@ -378,7 +379,8 @@ export interface DashboardData {
   cycle: CycleInfo
   pool: number
   enterprise: EnterpriseInfo
-  cap_totals: CapTotals
+  cap_totals: CapTotals | null
+  user_limit_scope?: 'budget' | 'legacy'
   product_split: ProductSplit[]
   daily: DailyPoint[]
   sessions_info: SessionsInfo

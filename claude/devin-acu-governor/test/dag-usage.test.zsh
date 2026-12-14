@@ -1,7 +1,7 @@
 #!/usr/bin/env zsh
-# dag usage — local read-only per-user consumed-vs-cap report.
+# dag usage — local read-only consumption report.
 # Drives bin/dag with a stubbed curl so the whole fetch/paginate/encode/compute
-# path runs offline. Asserts ratios, precedence, pagination, URL-encoding, flags,
+# path runs offline. Asserts consumption, pagination, URL-encoding, flags,
 # read-only behavior, and key non-leakage.
 set -u
 script_dir=${0:A:h}
@@ -30,9 +30,35 @@ for a in "$@"; do
   prev=$a
 done
 body='{}' code=404
+[[ -n "${DAG_TEST_URLS:-}" ]] && print -r -- "$url" >> "$DAG_TEST_URLS"
 case "$url" in
   *consumption/cycles*)
     body='{"items":[{"after":0,"before":500000}]}'; code=200 ;;
+  *usage-policies/budgets?first=200*)
+    if [[ "${FAKE_BUDGET_ORG_SCOPE:-}" == newline ]]; then
+      body='{"items":[{"budget_id":"budget|one","name":"Budget One","status":"active","org_ids":["org-a\norg-b"]}],"has_next_page":false,"end_cursor":null}'
+    elif [[ "${FAKE_BUDGET_ORG_SCOPE:-}" == dot ]]; then
+      body='{"items":[{"budget_id":"budget|one","name":"Budget One","status":"active","org_ids":[".."]}],"has_next_page":false,"end_cursor":null}'
+    else
+      body='{"items":[
+        {"budget_id":"budget|one","name":"Budget One","status":"active","org_ids":["org-a","org-b"]},
+        {"budget_id":"budget-two","name":"Other Budget","status":"active","org_ids":["org-other"]}
+      ],"has_next_page":false,"end_cursor":null}'
+    fi
+    code=200 ;;
+  *usage-policies/budgets/budget%7Cone/users/u1*)
+    if [[ "${FAKE_BUDGET_TIER_LIMIT:-}" == missing ]]; then
+      body='{"user_id":"u1","cycle_acu_limit_override":null,"temporary_cycle_acu_limit":null,"effective_cycle_acu_limit":0,"tier_name":"Starter","limit_source":"tier"}'
+    else
+      body='{"user_id":"u1","cycle_acu_limit_override":null,"temporary_cycle_acu_limit":null,"effective_cycle_acu_limit":0,"tier_cycle_acu_limit":100,"tier_name":"Starter","limit_source":"tier"}'
+    fi
+    code=200 ;;
+  *organizations/org-a/consumption/daily/users/u1*)
+    body='{"total_acus":10,"consumption_by_date":[{"date":86400,"acus":10,"acus_by_product":{"devin":6,"cascade":4}}]}'; code="${FAKE_BUDGET_ORG_A_CODE:-200}" ;;
+  *organizations/org-b/consumption/daily/users/u1*)
+    body='{"total_acus":20,"consumption_by_date":[{"date":86400,"acus":20,"acus_by_product":{"devin":10,"cascade":10}}]}'; code="${FAKE_BUDGET_ORG_B_CODE:-200}" ;;
+  *organizations/org-other/consumption/daily/users/u1*)
+    body='{"total_acus":999,"consumption_by_date":[{"date":86400,"acus":999}]}'; code=200 ;;
   *users/consumption/acu-limits*)              # default per-user cap
     body='{"local_agent":{"cycle_acu_limit":300}}'; code=200 ;;
   *members/idp-users*email=idp-only%40x.io*)
@@ -50,6 +76,8 @@ case "$url" in
     ],"has_next_page":false,"total":4}'; code=200 ;;
   *members/users*email=a%40x.io*)
     body='{"items":[{"user_id":"u1","email":"a@x.io","name":"A"}],"has_next_page":false,"total":1}'; code=200 ;;
+  *members/users*email=dot-user%40x.io*)
+    body='{"items":[{"user_id":"..","email":"dot-user@x.io","name":"Dot User"}],"has_next_page":false,"total":1}'; code=200 ;;
   *members/users*email=dupe%40x.io*)
     body='{"items":[{"user_id":"dupe-1","email":"dupe@x.io","name":"Dupe One"},{"user_id":"dupe-2","email":"DUPE@x.io","name":"Dupe Two"}],"has_next_page":false,"total":2}'; code=200 ;;
   *members/users*email=authfail%40x.io*)
@@ -85,7 +113,7 @@ chmod +x "${tmpdir}/bin/curl"
 
 writes="${tmpdir}/writes.log"; : > "$writes"
 run_usage() {
-  PATH="${tmpdir}/bin:$PATH" DAG_TEST_WRITES="$writes" \
+  PATH="${tmpdir}/bin:$PATH" DAG_TEST_WRITES="$writes" DAG_TEST_URLS="${tmpdir}/urls.log" \
     DEVIN_COG_KEY=test-cog-key DAG_NOW_EPOCH=345600 \
     DAG_STATE_DIR="${tmpdir}/state" \
     zsh "$dag" usage "$@"
@@ -94,18 +122,14 @@ run_usage() {
 # 1. Default table run.
 out=$(run_usage 2>/dev/null); rc=$?
 assert_exit "usage rc" 0 $rc
-assert_contains "usage header" "$out" "per-user consumed vs Local Agent cap"
-assert_contains "usage default cap line" "$out" "default per-user Local Agent cap: 300"
+assert_contains "usage header" "$out" "enterprise consumption"
+assert_contains "usage scope note" "$out" "User limits are budget-scoped"
 assert_contains "usage user a" "$out" "a@x.io"
 assert_contains "usage user b (page 2)" "$out" "b@x.io"      # pagination via after=CUR1
 assert_contains "usage user c" "$out" "c@x.io"
-assert_contains "usage over state" "$out" "OVER"
-# a: 350/300 = 116.7% (override 404 -> inherits default 300)
-assert_contains "usage a ratio" "$out" "116.7"
-# c: 50/300 = 16.7% via URL-encoded user_id okta%7Cu3
-assert_contains "usage c ratio (uri-encoded id)" "$out" "16.7"
+assert_contains "usage consumption total" "$out" "350"
 assert_contains "usage totals" "$out" "3 users"
-assert_contains "usage ui instruction" "$out" "Enterprise Settings > Consumption"
+assert_contains "usage scope instruction" "$out" "User limits are budget-scoped"
 
 # 2. Read-only: stub saw no write verb.
 nwrites=$(wc -l < "$writes" | tr -d ' ')
@@ -119,12 +143,9 @@ js=$(run_usage --json 2>/dev/null); rc=$?
 assert_exit "usage --json rc" 0 $rc
 assert_eq "usage json row count" 3 "$(jq '.rows|length' <<<"$js")"
 assert_eq "usage json top email" "a@x.io" "$(jq -r '.rows[0].email' <<<"$js")"
-assert_eq "usage json top source (default inherited)" "default" "$(jq -r '.rows[0].source' <<<"$js")"
-assert_eq "usage json top state" "OVER" "$(jq -r '.rows[0].state' <<<"$js")"
-assert_eq "usage json b override precedence" "override" "$(jq -r '.rows[]|select(.email=="b@x.io").source' <<<"$js")"
-assert_eq "usage json b cap" "500" "$(jq -r '.rows[]|select(.email=="b@x.io").cap' <<<"$js")"
-assert_eq "usage json sum_caps" "1100" "$(jq -r '.totals.sum_caps' <<<"$js")"
-assert_eq "usage json n_over" "1" "$(jq -r '.totals.n_over' <<<"$js")"
+assert_eq "usage json scope" "enterprise" "$(jq -r '.usage_scope' <<<"$js")"
+assert_eq "usage json consumed" "350" "$(jq -r '.rows[0].consumed' <<<"$js")"
+if jq -e '.rows[] | has("cap") or has("ratio") or has("state")' <<<"$js" >/dev/null; then _fail "usage JSON must omit retired cap fields"; else _ok; fi
 
 # 5. --top limits rows.
 out=$(run_usage --top 1 2>/dev/null); rc=$?
@@ -180,7 +201,13 @@ assert_eq "usage --user-email json id" "u1" "$(jq -r '.user.user_id' <<<"$js")"
 assert_eq "usage --user-email json total" "350" "$(jq -r '.usage.total_acus' <<<"$js")"
 assert_eq "usage --user-email json days" "3" "$(jq -r '.usage.daily|length' <<<"$js")"
 assert_eq "usage --user-email json devin total" "170" "$(jq -r '.usage.product_totals.devin' <<<"$js")"
-assert_eq "usage --user-email json cap source" "default" "$(jq -r '.effective_cap.source' <<<"$js")"
+assert_eq "usage --user-email enterprise scope" "enterprise" "$(jq -r '.usage_scope' <<<"$js")"
+if jq -e 'has("effective_cap") or has("default_cap") or has("override")' <<<"$js" >/dev/null; then _fail "user detail must omit retired cap fields"; else _ok; fi
+if grep -E 'v3beta1/enterprise/users.*/consumption/acu-limits|v3beta1/enterprise/users/consumption/acu-limits' "${tmpdir}/urls.log" >/dev/null; then
+  _fail "usage called a legacy account-wide or per-user limit endpoint"
+else
+  _ok
+fi
 
 # 6g. --user-email falls back to IDP-derived users when direct enterprise lookup has no exact match.
 out=$(run_usage --user-email idp-only@x.io 2>/dev/null); rc=$?
@@ -229,54 +256,87 @@ assert_exit "usage --group missing rc" 1 $rc
 assert_contains "usage --group missing msg" "$out" "no users found for IDP group 'Missing Group'"
 assert_contains "usage --group missing candidates" "$out" "Core Eng"
 
-# 6i. Donor record (cycle-scoped): a recorded donor whose usage sits under 85%
-#     of their pre-reduction baseline cap is DONOR, not OVER/NEAR; the raw state
-#     and baseline stay visible in JSON. Fixture cycle_start is 0.
-mkdir -p "${tmpdir}/state"
-cat > "${tmpdir}/state/donors.json" <<'EOF'
-{"cycle_start": 0, "cycle_end": 500000, "updated": "1970-01-05T00:00:00Z",
- "donors": {"a@x.io": {"user_id": "u1", "baseline_cap": 500, "cap_after": 300,
-   "given_total": 200, "last_given_at": "1970-01-05T00:00:00Z", "reductions": []}}}
-EOF
-js=$(run_usage --json 2>/dev/null); rc=$?
-assert_exit "usage donor json rc" 0 $rc
-assert_eq "usage donor state" "DONOR" "$(jq -r '.rows[]|select(.email=="a@x.io").state' <<<"$js")"
-assert_eq "usage donor raw state" "OVER" "$(jq -r '.rows[]|select(.email=="a@x.io").raw_state' <<<"$js")"
-assert_eq "usage donor baseline" "500" "$(jq -r '.rows[]|select(.email=="a@x.io").donor_baseline' <<<"$js")"
-assert_eq "usage donor n_over drops" "0" "$(jq -r '.totals.n_over' <<<"$js")"
-assert_eq "usage donor n_donor" "1" "$(jq -r '.totals.n_donor' <<<"$js")"
-assert_eq "usage donor others untouched" "OK" "$(jq -r '.rows[]|select(.email=="c@x.io").state' <<<"$js")"
-out=$(run_usage 2>/dev/null)
-assert_contains "usage donor table state" "$out" "DONOR"
-assert_contains "usage donor totals line" "$out" "DONOR 1"
+# 6i. Budget scope aggregates only the selected budget's directly linked orgs,
+# preserves an explicit zero effective policy, and never calls legacy limits or
+# the enterprise-wide user-consumption route.
+: > "${tmpdir}/urls.log"
+js=$(run_usage --user-email a@x.io --budget 'budget|one' --json); rc=$?
+assert_exit "budget usage rc" 0 $rc
+assert_eq "budget usage scope" "budget" "$(jq -r '.usage_scope' <<<"$js")"
+assert_eq "budget selected exact id" "budget|one" "$(jq -r '.budget.budget_id' <<<"$js")"
+assert_eq "budget direct org list" "org-a,org-b" "$(jq -r '.budget.org_ids|join(",")' <<<"$js")"
+assert_eq "budget aggregate total" "30" "$(jq -r '.usage.total_acus' <<<"$js")"
+assert_eq "budget aggregate one date" "1" "$(jq -r '.usage.daily|length' <<<"$js")"
+assert_eq "budget aggregate date ACUs" "30" "$(jq -r '.usage.daily[0].acus' <<<"$js")"
+assert_eq "budget aggregate devin" "16" "$(jq -r '.usage.product_totals.devin' <<<"$js")"
+assert_eq "budget aggregate cascade" "14" "$(jq -r '.usage.product_totals.cascade' <<<"$js")"
+assert_eq "budget effective zero retained" "0" "$(jq -r '.user_policy.effective_cycle_acu_limit' <<<"$js")"
+assert_contains "budget lookup URL encoded" "$(<"${tmpdir}/urls.log")" "/budgets/budget%7Cone/users/u1"
+assert_contains "budget first org direct usage" "$(<"${tmpdir}/urls.log")" "/organizations/org-a/consumption/daily/users/u1"
+assert_contains "budget second org direct usage" "$(<"${tmpdir}/urls.log")" "/organizations/org-b/consumption/daily/users/u1"
+if grep -qE 'org-other|v3beta1/enterprise/users/.*/acu-limits|v3/enterprise/consumption/daily/users/u1' "${tmpdir}/urls.log"; then
+  _fail "budget scope leaked to another org or a legacy/global user endpoint"
+else
+  _ok
+fi
 
-# 6i2. High usage vs baseline is NOT suppressed (350 >= 0.85 * 400 = 340).
-cat > "${tmpdir}/state/donors.json" <<'EOF'
-{"cycle_start": 0, "cycle_end": 500000, "updated": "1970-01-05T00:00:00Z",
- "donors": {"a@x.io": {"user_id": "u1", "baseline_cap": 400, "cap_after": 300,
-   "given_total": 100, "last_given_at": "1970-01-05T00:00:00Z", "reductions": []}}}
-EOF
-js=$(run_usage --json 2>/dev/null); rc=$?
-assert_exit "usage hot donor rc" 0 $rc
-assert_eq "usage hot donor stays over" "OVER" "$(jq -r '.rows[]|select(.email=="a@x.io").state' <<<"$js")"
+# Required org failures publish no partial JSON.
+: > "${tmpdir}/urls.log"
+out=$(FAKE_BUDGET_ORG_B_CODE=500 run_usage --user-email a@x.io --budget 'budget|one' --json \
+  > "${tmpdir}/budget-failed.stdout" 2> "${tmpdir}/budget-failed.stderr"); rc=$?
+assert_exit "budget required org failure" 1 $rc
+assert_eq "budget failure publishes no output" "" "$(<"${tmpdir}/budget-failed.stdout")"
 
-# 6i3. Stale record (cycle_start mismatch) is ignored — the billing-cycle wipe.
-cat > "${tmpdir}/state/donors.json" <<'EOF'
-{"cycle_start": 999999, "cycle_end": 1500000, "updated": "1970-01-05T00:00:00Z",
- "donors": {"a@x.io": {"user_id": "u1", "baseline_cap": 500, "cap_after": 300,
-   "given_total": 200, "last_given_at": "1970-01-05T00:00:00Z", "reductions": []}}}
-EOF
-js=$(run_usage --json 2>/dev/null); rc=$?
-assert_exit "usage stale donor rc" 0 $rc
-assert_eq "usage stale donor over again" "OVER" "$(jq -r '.rows[]|select(.email=="a@x.io").state' <<<"$js")"
-assert_eq "usage stale donor baseline null" "null" "$(jq -r '.rows[]|select(.email=="a@x.io").donor_baseline' <<<"$js")"
+# Malformed direct-org scope and a dot-segment user ID must fail before any
+# consumption URL can be constructed.
+for bad_scope in newline dot; do
+  : > "${tmpdir}/urls.log"
+  out=$(FAKE_BUDGET_ORG_SCOPE="$bad_scope" run_usage --user-email a@x.io --budget 'budget|one' --json 2>&1); rc=$?
+  assert_exit "budget ${bad_scope} org scope rejected" 1 $rc
+  if grep -F '/consumption/daily/users/' "${tmpdir}/urls.log" >/dev/null; then
+    _fail "budget ${bad_scope} org scope made a consumption call"
+  else
+    _ok
+  fi
+done
 
-# 6i4. Invalid donor record degrades to "no record" without failing.
-print -r -- 'not json' > "${tmpdir}/state/donors.json"
-js=$(run_usage --json 2>/dev/null); rc=$?
-assert_exit "usage bad donor rc" 0 $rc
-assert_eq "usage bad donor ignored" "OVER" "$(jq -r '.rows[]|select(.email=="a@x.io").state' <<<"$js")"
-rm -f "${tmpdir}/state/donors.json"
+: > "${tmpdir}/urls.log"
+out=$(run_usage --user-email dot-user@x.io --budget 'budget|one' --json 2>&1); rc=$?
+assert_exit "budget dot user ID rejected" 1 $rc
+assert_contains "budget dot user validation" "$out" "invalid resolved user ID"
+if grep -E 'usage-policies/budgets|consumption/daily/users' "${tmpdir}/urls.log" >/dev/null; then
+  _fail "budget dot user ID reached a scoped policy/consumption URL"
+else
+  _ok
+fi
+
+out=$(FAKE_BUDGET_TIER_LIMIT=missing run_usage --user-email a@x.io --budget 'budget|one' 2>&1); rc=$?
+assert_exit "budget missing tier limit text rc" 0 $rc
+assert_contains "budget missing tier limit is unknown" "$out" "tier cap Unknown"
+
+# Scope validation rejects malformed IDs and incompatible report modes pre-network.
+: > "${tmpdir}/urls.log"
+out=$(run_usage --user-email a@x.io --budget .. 2>&1); rc=$?
+assert_exit "budget dot ID rejected" 2 $rc
+out=$(run_usage --user-email a@x.io --budget 'bad/id' 2>&1); rc=$?
+assert_exit "budget slash ID rejected" 2 $rc
+out=$(run_usage --user-email a@x.io --budget '' 2>&1); rc=$?
+assert_exit "budget empty ID rejected" 2 $rc
+out=$(run_usage --user-email a@x.io --budget '-option' 2>&1); rc=$?
+assert_exit "budget option-like ID rejected" 2 $rc
+out=$(run_usage --user-email a@x.io --budget 'bad?query' 2>&1); rc=$?
+assert_exit "budget query ID rejected" 2 $rc
+out=$(run_usage --user-email a@x.io --budget 'bad#fragment' 2>&1); rc=$?
+assert_exit "budget fragment ID rejected" 2 $rc
+out=$(run_usage --user-email a@x.io --budget $'bad\001id' 2>&1); rc=$?
+assert_exit "budget control ID rejected" 2 $rc
+out=$(run_usage --budget budget 2>&1); rc=$?
+assert_exit "budget requires email mode" 2 $rc
+out=$(run_usage --user-email a@x.io --budget budget --group Core 2>&1); rc=$?
+assert_exit "budget rejects group" 2 $rc
+out=$(run_usage --user-email a@x.io --budget budget --top 1 2>&1); rc=$?
+assert_exit "budget rejects top" 2 $rc
+assert_eq "invalid budget input makes no calls" "0" "$(wc -l < "${tmpdir}/urls.log" | tr -d ' ')"
 
 # 7. Missing cog key -> exit 1 with setup hint.
 out=$(PATH="${tmpdir}/bin:$PATH" DEVIN_COG_KEY="" DAG_NOW_EPOCH=1000 zsh "$dag" usage 2>&1); rc=$?

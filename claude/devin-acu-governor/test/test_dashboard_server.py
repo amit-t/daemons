@@ -39,6 +39,10 @@ class Upstream(BaseHTTPRequestHandler):
     ]
     patches = []
     auth_headers = []
+    user_policy_paths = []
+    user_policy_patches = []
+    user_policy = {}
+    user_verification_mismatch = False
     verification_mismatch = False
     verification_failure = False
     pagination_mode = "normal"
@@ -62,7 +66,13 @@ class Upstream(BaseHTTPRequestHandler):
     def do_GET(self):
         self.auth_headers.append(self.headers.get("Authorization"))
         path = self.path.split("?", 1)[0]
-        if path.endswith("/budgets"):
+        if "/v3/enterprise/usage-policies/budgets/" in path and "/users/" in path:
+            self.user_policy_paths.append(path)
+            policy = dict(self.user_policy)
+            if self.user_verification_mismatch and self.user_policy_patches:
+                policy["effective_cycle_acu_limit"] = 99
+            self.send_json(200, policy)
+        elif path.endswith("/budgets"):
             if self.verification_failure and self.patches:
                 self.send_json(500, {"detail": "verification unavailable"})
             elif "after=p2" in self.path:
@@ -109,6 +119,27 @@ class Upstream(BaseHTTPRequestHandler):
         self.auth_headers.append(self.headers.get("Authorization"))
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length))
+        if "/v3/enterprise/usage-policies/budgets/" in self.path and "/users/" in self.path:
+            self.user_policy_paths.append(self.path)
+            self.user_policy_patches.append(body)
+            if "cycle_acu_limit" not in body:
+                self.send_json(400, {})
+                return
+            value = body["cycle_acu_limit"]
+            if value is None:
+                self.user_policy["cycle_acu_limit_override"] = None
+                self.user_policy["temporary_cycle_acu_limit"] = None
+                self.user_policy["effective_cycle_acu_limit"] = self.user_policy["tier_cycle_acu_limit"]
+            elif body.get("kind") == "permanent":
+                self.user_policy["cycle_acu_limit_override"] = value
+                self.user_policy["temporary_cycle_acu_limit"] = None
+                self.user_policy["effective_cycle_acu_limit"] = value
+            else:
+                self.user_policy["temporary_cycle_acu_limit"] = value
+                self.user_policy["effective_cycle_acu_limit"] = value
+            self.send_response(204)
+            self.end_headers()
+            return
         self.patches.append(body)
         if "/tiers/" in self.path:
             tier_id = self.path.rsplit("/", 1)[-1]
@@ -182,6 +213,18 @@ class DashboardServerTest(unittest.TestCase):
         ]
         Upstream.patches = []
         Upstream.auth_headers = []
+        Upstream.user_policy_paths = []
+        Upstream.user_policy_patches = []
+        Upstream.user_policy = {
+            "user_id": "auth0|alice",
+            "cycle_acu_limit_override": 100,
+            "temporary_cycle_acu_limit": 75,
+            "effective_cycle_acu_limit": 75,
+            "tier_cycle_acu_limit": 120,
+            "tier_name": "Starter",
+            "limit_source": "temporary",
+        }
+        Upstream.user_verification_mismatch = False
         Upstream.verification_mismatch = False
         Upstream.verification_failure = False
         Upstream.pagination_mode = "normal"
@@ -244,6 +287,20 @@ class DashboardServerTest(unittest.TestCase):
         value.update(overrides)
         return value
 
+    def valid_user_update(self, **overrides):
+        value = {
+            "budget_id": "child",
+            "user_id": "auth0|alice",
+            "kind": "temporary",
+            "cycle_acu_limit": 90,
+            "expected_permanent": 100,
+            "expected_temporary": 75,
+            "expected_effective": 75,
+            "confirm": "UPDATE USER LIMIT",
+        }
+        value.update(overrides)
+        return value
+
     def test_live_pagination_and_detail_degrade_without_leaking_auth(self):
         status, body = self.request("GET", "/__dag_budgets")
         self.assertEqual(status, 200)
@@ -256,6 +313,136 @@ class DashboardServerTest(unittest.TestCase):
         self.assertTrue(all(header == "Bearer test-secret" for header in Upstream.auth_headers))
         self.assertFalse(str(self.header).startswith(str(self.served)))
         self.assertEqual(self.header.stat().st_mode & 0o777, 0o600)
+
+    def test_budget_user_policy_get_is_scoped_encoded_and_authorized(self):
+        status, body = self.request(
+            "GET",
+            "/__dag_budget_user?budget_id=child&user_id=auth0%7Calice",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, Upstream.user_policy)
+        self.assertEqual(
+            Upstream.user_policy_paths,
+            ["/v3/enterprise/usage-policies/budgets/child/users/auth0%7Calice"],
+        )
+        self.assertTrue(Upstream.auth_headers)
+        self.assertTrue(all(header == "Bearer test-secret" for header in Upstream.auth_headers))
+
+    def test_budget_user_policy_rejects_dot_ids_and_invalid_upstream_shapes(self):
+        for query in (
+            "budget_id=.&user_id=auth0%7Calice",
+            "budget_id=child&user_id=..",
+            "budget_id=..&user_id=auth0%7Calice",
+        ):
+            status, _ = self.request("GET", f"/__dag_budget_user?{query}")
+            self.assertEqual(status, 400)
+        status, body = self.request(
+            "GET",
+            "/__dag_budget_user?budget_id=child&user_id=auth0%7Calice",
+        )
+        self.assertEqual(status, 200)
+        Upstream.user_policy.pop("temporary_cycle_acu_limit")
+        status, body = self.request(
+            "GET",
+            "/__dag_budget_user?budget_id=child&user_id=auth0%7Calice",
+        )
+        self.assertEqual(status, 502)
+        self.assertEqual(body["error"], "Devin returned an invalid budget user policy")
+
+    def test_budget_user_update_temporary_preserves_permanent_and_sends_exact_body(self):
+        headers = {"Origin": self.base, "X-DAG-Write": "1", "Content-Type": "application/json"}
+        status, body = self.request("POST", "/__dag_budget_user_update", self.valid_user_update(), headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(Upstream.user_policy_patches, [{"cycle_acu_limit": 90, "kind": "temporary"}])
+        self.assertEqual(body["policy"]["cycle_acu_limit_override"], 100)
+        self.assertEqual(body["policy"]["temporary_cycle_acu_limit"], 90)
+        self.assertEqual(body["policy"]["effective_cycle_acu_limit"], 90)
+        self.assertEqual(
+            Upstream.user_policy_paths,
+            [
+                "/v3/enterprise/usage-policies/budgets/child/users/auth0%7Calice",
+                "/v3/enterprise/usage-policies/budgets/child/users/auth0%7Calice",
+                "/v3/enterprise/usage-policies/budgets/child/users/auth0%7Calice",
+            ],
+        )
+        self.assertTrue(self.request_file.exists())
+
+    def test_budget_user_update_permanent_zero_clears_temporary(self):
+        headers = {"Origin": self.base, "X-DAG-Write": "1", "Content-Type": "application/json"}
+        status, body = self.request(
+            "POST",
+            "/__dag_budget_user_update",
+            self.valid_user_update(kind="permanent", cycle_acu_limit=0),
+            headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(Upstream.user_policy_patches, [{"cycle_acu_limit": 0, "kind": "permanent"}])
+        self.assertEqual(body["policy"]["cycle_acu_limit_override"], 0)
+        self.assertIsNone(body["policy"]["temporary_cycle_acu_limit"])
+        self.assertEqual(body["policy"]["effective_cycle_acu_limit"], 0)
+
+    def test_budget_user_update_clear_sends_null_and_clears_both_overrides(self):
+        headers = {"Origin": self.base, "X-DAG-Write": "1", "Content-Type": "application/json"}
+        status, body = self.request(
+            "POST",
+            "/__dag_budget_user_update",
+            self.valid_user_update(kind="clear", cycle_acu_limit=None),
+            headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(Upstream.user_policy_patches, [{"cycle_acu_limit": None}])
+        self.assertIsNone(body["policy"]["cycle_acu_limit_override"])
+        self.assertIsNone(body["policy"]["temporary_cycle_acu_limit"])
+        self.assertEqual(body["policy"]["effective_cycle_acu_limit"], 120)
+
+    def test_budget_user_update_noop_does_not_patch_and_rejects_dot_ids(self):
+        headers = {"Origin": self.base, "X-DAG-Write": "1", "Content-Type": "application/json"}
+        status, body = self.request(
+            "POST",
+            "/__dag_budget_user_update",
+            self.valid_user_update(cycle_acu_limit=75),
+            headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["policy"], Upstream.user_policy)
+        self.assertEqual(Upstream.user_policy_patches, [])
+        for overrides in ({"budget_id": "."}, {"user_id": ".."}):
+            status, _ = self.request(
+                "POST",
+                "/__dag_budget_user_update",
+                self.valid_user_update(**overrides),
+                headers,
+            )
+            self.assertEqual(status, 400)
+        self.assertEqual(Upstream.user_policy_patches, [])
+
+    def test_budget_user_update_rejects_stale_effective_and_wrong_origin_without_patch(self):
+        headers = {"Origin": self.base, "X-DAG-Write": "1", "Content-Type": "application/json"}
+        status, _ = self.request(
+            "POST",
+            "/__dag_budget_user_update",
+            self.valid_user_update(expected_effective=74),
+            headers,
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(Upstream.user_policy_patches, [])
+        status, _ = self.request(
+            "POST",
+            "/__dag_budget_user_update",
+            self.valid_user_update(),
+            {"Origin": "http://example.com", "X-DAG-Write": "1", "Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(Upstream.user_policy_patches, [])
+
+    def test_budget_user_update_verification_mismatch_is_partial_success(self):
+        Upstream.user_verification_mismatch = True
+        headers = {"Origin": self.base, "X-DAG-Write": "1", "Content-Type": "application/json"}
+        status, body = self.request("POST", "/__dag_budget_user_update", self.valid_user_update(), headers)
+        self.assertEqual(status, 502)
+        self.assertTrue(body["partial_success"])
+        self.assertEqual(Upstream.user_policy_patches, [{"cycle_acu_limit": 90, "kind": "temporary"}])
+        self.assertTrue(self.request_file.exists())
 
     def test_unreadable_detail_endpoints_degrade_explicitly(self):
         Upstream.details_unavailable = True

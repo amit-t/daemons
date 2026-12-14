@@ -254,4 +254,17 @@ describe('UserTable forecast column', () => {
     expect(screen.queryByText('under', { selector: 'span.badge' })).not.toBeInTheDocument()
     expect(screen.getAllByText('—').length).toBeGreaterThan(0)
   })
+
+  test('budget mode keeps spend while hiding all legacy cap columns and filters', () => {
+    render(<UserTable users={[alice]} orgs={[platformOrg]} onSelect={vi.fn()} budgetUserLimits />)
+
+    expect(screen.getByRole('heading', { name: 'Users' })).toBeInTheDocument()
+    expect(screen.getByText('42')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /open budgets to inspect a user's policy/i })).toHaveAttribute('href', '#/budgets')
+    for (const label of ['Effective cap', 'Headroom', '% of cap', 'Status', 'Forecast', 'Cap source']) {
+      expect(screen.queryByRole('columnheader', { name: label })).not.toBeInTheDocument()
+    }
+    expect(screen.queryByRole('button', { name: /ok \(/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /cap: /i })).not.toBeInTheDocument()
+  })
 })

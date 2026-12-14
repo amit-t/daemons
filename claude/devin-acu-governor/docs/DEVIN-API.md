@@ -91,23 +91,22 @@ prompt traces as a full execution log.
 
 ## 4. Devin API v3beta1 — Local Agent ACU limits (legacy gates)
 
-Local Agent limits cover Devin Desktop, Windsurf JetBrains, and Devin CLI.
-Two independent gates are enforced on each new Local Agent message: the user's
-effective limit and the billing org's aggregate limit. Both must pass. All
-limits reset each billing cycle.
+Archival reference only. Account-wide user allocation has migrated to
+budget-scoped policies. Do not use the legacy user endpoints or infer a
+current effective policy from them. The per-user route addresses only the
+billing-org budget; the old account default is no longer enforced. Separate
+org-only gate operations remain legacy compatibility utilities.
 
 | Endpoint | Methods | Notes |
 |---|---|---|
-| `/v3beta1/enterprise/users/{user_id}/consumption/acu-limits` | GET / PATCH / DELETE | Per-user override. PATCH body `{"local_agent":{"cycle_acu_limit":N}}`; include `billing_org_id` to assign billing attribution. An override **replaces** the default user limit, never adds to it. PATCH returns 204. GET returns only explicit settings — never the inherited effective default. |
-| `/v3beta1/enterprise/users/consumption/acu-limits` | GET / PATCH / DELETE | Default per-user limit for users without overrides. |
+| `/v3beta1/enterprise/users/{user_id}/consumption/acu-limits` | GET / PATCH / DELETE | Legacy per-user route; billing-org scoped only. Not a budget-user policy API. |
+| `/v3beta1/enterprise/users/consumption/acu-limits` | GET / PATCH / DELETE | Legacy account default; no longer enforced after migration. |
 | `/v3beta1/enterprise/organizations/{org_id}/consumption/acu-limits` | GET / PATCH / DELETE | Org gates. PATCH `{"local_agent":{"cycle_acu_limit":N}}` or `{"cloud_agent":{"cycle_acu_limit":N}}`. **Send only the gate being changed** — the other key is preserved only if omitted. `{"local_agent":null}` clears a gate (= unlimited). PATCH returns 204. |
 
-Semantics worth copying into any client:
+Legacy semantics (archival):
 
 - `cycle_acu_limit: 0` **blocks** usage for that scope; `null` **clears** the
   gate (unlimited). The two are opposites — do not confuse them.
-- Billing attribution resolves as: explicit `billing_org_id` on the user's
-  settings, else the user's first accessible org.
 - *Verified live:* there is **no enterprise-wide ACU-limit endpoint** —
   `/v3beta1/enterprise/consumption/acu-limits` returns 404. An enterprise
   ceiling must be enforced client-side as Σ over every org's gates.
@@ -115,9 +114,27 @@ Semantics worth copying into any client:
   `app.devin.ai > Enterprise Settings > Consumption` shows current-cycle usage
   by product/user but not these settings. Verify writes by GET.
 
-## 5. Devin API v3beta1 — unified Budgets (current model)
+## 5. Stable budget-user policies and unified budgets
 
-The Budgets API supersedes the per-org Local Agent/Cloud gates. Budgets form a
+The CLI uses stable v3 budget-list, user-policy, and direct-org consumption
+reads. Policies are specific to one budget and apply to that budget's directly
+linked organizations; no parent user-policy inheritance is implied. The budget
+aggregate still covers descendant usage. The lead independently confirmed live
+GETs for the budget list, scoped user policy, and org-user consumption paths;
+this review did not repeat those calls or copy live response data. Writes were
+tested with mocks only. The historical `Last verified` date above is unchanged.
+
+| Endpoint | Methods | Notes |
+|---|---|---|
+| `/v3/enterprise/usage-policies/budgets?first=200&after=<cursor>` | GET | Stable cursor-paginated budget list used by the CLI to resolve exact active budget IDs and their directly linked `org_ids`. |
+| `/v3/enterprise/usage-policies/budgets/{budget_id}/users/{user_id}` | GET / PATCH | GET returns matching `user_id`, `cycle_acu_limit_override`, `temporary_cycle_acu_limit`, `effective_cycle_acu_limit`, `tier_cycle_acu_limit`, `tier_name`, and `limit_source`. PATCH `{"cycle_acu_limit":N,"kind":"permanent"}` sets permanent and clears temporary; `"kind":"temporary"` sets temporary and preserves permanent; `{"cycle_acu_limit":null}` clears both overrides without changing tier. Set PATCH returns 204. Use the exact budget and user IDs, URL-encoded as path segments. Requires `ManageAcuLimits` or delegated budget access. |
+| `/v3/organizations/{org_id}/consumption/daily/users/{user_id}?time_after=&time_before=` | GET | User consumption inside one organization. Requires `ViewOrgConsumption`. For a budget-scoped total, aggregate only its direct `org_ids`; do not use enterprise-wide user consumption or descendants. |
+
+The dashboard's aggregate budget tree/detail, edits, tier, and request controls
+remain on the existing beta bridge endpoints below; they are separate from the
+stable v3 CLI reads and budget-user policy contract.
+
+Budgets form a
 tree: an account root, children, grandchildren. A child's allocation may exceed
 its parent's — the parent still enforces combined **actual usage** at its own
 limit, so overallocation is legal and must be surfaced, not refused.
@@ -137,7 +154,7 @@ Concurrency pattern DAG uses for every budget/tier/request write: re-read the
 resource immediately before the write, compare against the values shown to the
 operator, abort on mismatch (compare-and-swap by hand), write, then GET-verify.
 
-UI: `app.devin.ai > Enterprise Settings > Budgets`.
+UI: `app.devin.ai > Enterprise Settings > Usage policies > Budgets`.
 
 ## 6. Windsurf analytics — the only per-model / per-IDE source
 
